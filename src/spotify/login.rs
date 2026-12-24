@@ -30,10 +30,12 @@ pub async fn connect(data: &Path) -> Res<Session> {
   Ok(session)
 }
 
-/// Only a login that Spotify refuses is worth deleting, not one that it could not be asked about.
+/// Only a login that Spotify refuses is worth deleting, not one that it could not be asked about. librespot has the same
+/// kind of error for a connection that macOS or a firewall blocks, and keeps the type for a refused login to itself.
 fn no_connection(error: &Error, data: &Path) -> String {
+  let blocked = error.error.is::<std::io::Error>();
   match error.kind {
-    ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => format!(
+    ErrorKind::PermissionDenied if !blocked => format!(
       "Spotify refuses the saved login: {error}. If this persists, delete {}/credentials.json and log in again",
       data.display()
     ),
@@ -63,8 +65,11 @@ mod tests {
   #[test]
   fn keeps_the_login_when_offline() {
     let data = Path::new("/data");
-    let offline = no_connection(&Error::unavailable("no network"), data);
-    assert!(offline.starts_with("Cannot connect to Spotify: ") && !offline.contains("delete"), "{offline}");
+    let blocked = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    for error in [Error::unavailable("no network"), blocked.into()] {
+      let offline = no_connection(&error, data);
+      assert!(offline.starts_with("Cannot connect to Spotify: ") && !offline.contains("delete"), "{offline}");
+    }
     let refused = no_connection(&Error::permission_denied("bad credentials"), data);
     assert!(refused.contains("delete /data/credentials.json"), "{refused}");
   }
