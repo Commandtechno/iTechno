@@ -1,25 +1,46 @@
-//! Two front ends over one core: `cli` parses arguments and prints. Everything else is the core, which reports what it does
-//! to its caller and never prints or reads the terminal.
+//! Two front ends over one core: `cli` parses arguments and prints, and `tui` is the interface. Everything else is the
+//! core, which reports what it does to its caller and never prints or reads the terminal.
 
 mod audio;
 mod cli;
+mod ipod;
 mod job;
 mod music;
 mod paths;
 mod playlists;
+mod settings;
 mod spotify;
 mod sync;
+mod tui;
 
 use std::error::Error;
+use std::fs;
+use std::io::IsTerminal;
+use std::path::Path;
 use std::process::Command;
 
-pub type Res<T> = Result<T, Box<dyn Error>>;
+use paths::Paths;
+
+pub type Res<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 #[tokio::main]
 async fn main() {
-  if let Err(e) = cli::start().await {
+  let result = start().await;
+  if let Err(e) = &result {
     eprintln!("{e}");
-    std::process::exit(1);
+  }
+  // without waiting for work in the background, such as a sync that the interface was closed on
+  std::process::exit(result.is_err().into());
+}
+
+async fn start() -> Res<()> {
+  let paths = Paths::new(Path::new(&std::env::var("HOME")?));
+  fs::create_dir_all(&paths.data)?;
+  let args: Vec<String> = std::env::args().skip(1).collect();
+  if args.is_empty() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    tui::start(paths).await
+  } else {
+    cli::start(&args, &paths).await
   }
 }
 

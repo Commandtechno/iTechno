@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub struct Paths {
   /// Holds the Spotify login, and downloads until Music has them.
   pub data: PathBuf,
