@@ -2,15 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use futures_util::{StreamExt, TryStreamExt, stream};
 use librespot_core::date::Date;
-use librespot_core::error::ErrorKind;
 use librespot_core::{Session, SpotifyUri};
 use librespot_metadata::album::AlbumType;
 use librespot_metadata::external_id::ExternalId;
-use librespot_metadata::{Album, Metadata, Track};
+use librespot_metadata::{Album, Track};
 
 use super::Contents;
+use super::batch::batch;
 use crate::Res;
 
 /// One of an artist's own.
@@ -49,18 +48,11 @@ pub async fn recordings(session: &Session, contents: &Contents) -> Res<Vec<Vec<S
   if contents.releases.is_empty() {
     return Ok(contents.tracks.iter().map(|track| vec![track.clone()]).collect());
   }
-  let look_up = |track: SpotifyUri| async move {
-    let isrc = match Track::get(session, &track).await {
-      Ok(track) => isrc(&track.external_ids),
-      // Spotify has nothing on it, so nothing says that it is the same as another
-      Err(e) if matches!(e.kind, ErrorKind::NotFound | ErrorKind::FailedPrecondition) => None,
-      // taking it for another recording now could bring it in twice, so this waits for the next sync
-      Err(e) => return Err(e),
-    };
-    Ok(isrc.map(|isrc| (track, isrc)))
-  };
-  let isrcs: Vec<_> = stream::iter(contents.tracks.clone()).map(look_up).buffer_unordered(8).try_collect().await?;
-  Ok(group(&contents.releases, &isrcs.into_iter().flatten().collect()))
+  // if this fails, so does the artist until the next sync: going on without could bring in a recording twice
+  let tracks = batch::<Track>(session, &contents.tracks).await?;
+  let isrcs =
+    contents.tracks.iter().zip(tracks).filter_map(|(uri, track)| Some((uri.clone(), isrc(&track?.external_ids)?)));
+  Ok(group(&contents.releases, &isrcs.collect()))
 }
 
 /// The number that a recording keeps wherever it is released. Labels write it with and without dashes.
