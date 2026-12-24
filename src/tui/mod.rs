@@ -257,6 +257,7 @@ impl App {
       Message::JobInstalled(result) => {
         self.installing = false;
         self.refresh();
+        let result = result.map_err(|e| format!("Could not turn it on: {e}"));
         self.tell(result, "On. It syncs right away, and then every hour.");
       }
       Message::MusicAnswered(result) => {
@@ -393,7 +394,7 @@ impl App {
   }
 
   fn uninstall_job(&mut self) {
-    let result = job::uninstall(&self.paths).map_err(|e| e.to_string());
+    let result = job::uninstall(&self.paths).map_err(|e| format!("Could not turn it off: {e}"));
     self.refresh();
     self.tell(result, "Off. Your playlists stay added, for you to sync by hand.");
   }
@@ -607,6 +608,34 @@ mod tests {
     assert!(shown.contains("Click Apply") && shown.contains("open Finder"), "{shown}");
     press(&mut again, KeyCode::Esc);
     assert!(again.setup.is_none() && again.settings.set_up);
+  }
+
+  #[test]
+  fn setup_has_the_color_and_the_hourly_sync() {
+    let mut app = app(&test_folder("setup_has_the_color_and_the_hourly_sync"), true);
+    app.input(Input::Paste(LINKS.into()));
+    for key in ['h', 'c'] {
+      press(&mut app, KeyCode::Char(key));
+      assert!(app.color() == Color::Purple && app.notice.is_none() && app.setup.is_none());
+    }
+    app.setup = Some(Step::Color);
+    press(&mut app, KeyCode::Down);
+    assert_eq!(settings::load(&app.paths.data).color, Some(Color::Pink));
+    press(&mut app, KeyCode::Char('5'));
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("Off.") && shown.contains("enter turn on") && !shown.contains("turn off"), "{shown}");
+    app.job = true;
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("✓ On.") && shown.contains("t turn off"), "{shown}");
+    // numbers can be part of a link, but not its start
+    press(&mut app, KeyCode::Char('4'));
+    assert!(app.setup == Some(Step::Playlist));
+    "x5".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+    assert_eq!(app.input.as_deref(), Some("x5"));
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Char('1'));
+    assert!(app.setup == Some(Step::Color));
   }
 
   #[test]
