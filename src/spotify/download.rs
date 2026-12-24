@@ -1,45 +1,13 @@
-//! Login and downloads. Derived from oggify (https://github.com/pisto/oggify, see LICENSE).
+//! Audio from Spotify. Derived from oggify (https://github.com/pisto/oggify, see LICENSE).
 
-use std::io::{IsTerminal, Read};
-use std::path::Path;
+use std::io::Read;
 use std::time::Duration;
 
-use futures_util::StreamExt;
 use librespot_audio::{AudioDecrypt, AudioFile};
-use librespot_core::cache::Cache;
-use librespot_core::{FileId, Session, SessionConfig, SpotifyUri};
-use librespot_discovery::{DeviceType, Discovery};
+use librespot_core::{FileId, Session, SpotifyUri};
 use librespot_metadata::audio::{AudioFileFormat, AudioItem};
 
 use crate::Res;
-
-/// Logs in with the saved credentials. Without any, and with someone at the terminal, shows up as a
-/// device in the Spotify app's device picker to get them.
-pub async fn connect(data: &Path) -> Res<Session> {
-  // Spotify expects a stable id of 40 hex digits: this is sha1("iTechno")
-  let config = SessionConfig { device_id: "834544aa75c7d32a17c2b6cd6b99a1a105015e48".into(), ..Default::default() };
-  let cache = Cache::new(Some(data), None, None, None)?;
-  if let Some(credentials) = cache.credentials() {
-    let session = Session::new(config, Some(cache));
-    session.connect(credentials, true).await.map_err(|e| {
-      format!("Cannot log in to Spotify: {e}. If this persists, delete {}/credentials.json", data.display())
-    })?;
-    return Ok(session);
-  }
-  if !std::io::stderr().is_terminal() {
-    return Err("Not logged in to Spotify: run itechno in a terminal once".into());
-  }
-  let mut discovery = Discovery::builder(config.device_id.clone(), config.client_id.clone())
-    .name("iTechno")
-    .device_type(DeviceType::Computer)
-    .launch()?;
-  eprintln!("Open Spotify on this network and select \"iTechno\" in the devices menu to log in.");
-  let credentials = discovery.next().await.ok_or("Spotify Connect discovery stopped")?;
-  let session = Session::new(config, Some(cache));
-  session.connect(credentials, true).await?;
-  discovery.shutdown().await;
-  Ok(session)
-}
 
 fn ogg_file(item: &AudioItem) -> Option<FileId> {
   use AudioFileFormat::*;
