@@ -23,6 +23,15 @@ async fn main() {
   }
 }
 
+/// An empty folder for a test to use.
+#[cfg(test)]
+fn test_folder(test: &str) -> std::path::PathBuf {
+  let folder = std::env::temp_dir().join("itechno-tests").join(test);
+  let _ = std::fs::remove_dir_all(&folder);
+  std::fs::create_dir_all(&folder).unwrap();
+  folder
+}
+
 /// Runs a program that comes with macOS, returning what it prints.
 fn run(command: &mut Command) -> Res<String> {
   let output = command.output()?;
