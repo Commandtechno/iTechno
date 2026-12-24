@@ -19,20 +19,20 @@ pub enum Step {
   Color,
   Spotify,
   Music,
-  Playlist,
+  Library,
   Hourly,
   Ipod,
 }
 
 impl Step {
-  const ALL: [Step; 6] = [Step::Color, Step::Spotify, Step::Music, Step::Playlist, Step::Hourly, Step::Ipod];
+  const ALL: [Step; 6] = [Step::Color, Step::Spotify, Step::Music, Step::Library, Step::Hourly, Step::Ipod];
 
   fn name(self) -> &'static str {
     match self {
       Step::Color => "Color",
       Step::Spotify => "Spotify",
       Step::Music => "Music",
-      Step::Playlist => "Playlist",
+      Step::Library => "Library",
       Step::Hourly => "Hourly sync",
       Step::Ipod => "iPod",
     }
@@ -43,7 +43,7 @@ impl Step {
       Step::Color => "Pick a color",
       Step::Spotify => "Log in to Spotify",
       Step::Music => "Let itechno use Music",
-      Step::Playlist => "Add something to sync",
+      Step::Library => "Pick something to sync",
       Step::Hourly => "Sync every hour",
       Step::Ipod => "Set up the iPod",
     }
@@ -75,7 +75,7 @@ impl App {
       Step::Color => self.settings.color.is_some(),
       Step::Spotify => self.logged_in,
       Step::Music => self.music == Permission::Granted,
-      Step::Playlist => !self.sources.is_empty(),
+      Step::Library => !self.sources.is_empty(),
       Step::Hourly => self.job,
       Step::Ipod => self.settings.ipod,
     }
@@ -97,7 +97,7 @@ impl App {
     match step {
       Step::Spotify if !self.logged_in => self.log_in(),
       Step::Music => self.music = music::permission(false),
-      Step::Playlist => self.input = Some(String::new()),
+      Step::Library => self.open_library(),
       Step::Ipod => self.ipod = ipod::connected(),
       _ => (),
     }
@@ -117,7 +117,7 @@ impl App {
 
   pub fn setup_key(&mut self, key: KeyEvent) {
     let Some(step) = self.setup else { return };
-    if step == Step::Playlist && self.offer_key(key) {
+    if step == Step::Library && self.offer_key(key) {
       return;
     }
     match (key.code, step) {
@@ -128,12 +128,10 @@ impl App {
           self.go_to(Step::ALL[previous]);
         }
       }
+      // names can have numbers in them
+      (_, Step::Library) => self.library_key(key),
       (KeyCode::Enter, _) => self.setup_enter(step),
-      // no link starts with a number
-      (KeyCode::Char(number @ '1'..='6'), _) if self.input.as_ref().is_none_or(String::is_empty) => {
-        self.go_to(Step::ALL[number as usize - '1' as usize]);
-      }
-      (_, Step::Playlist) => self.type_key(key),
+      (KeyCode::Char(number @ '1'..='6'), _) => self.go_to(Step::ALL[number as usize - '1' as usize]),
       (KeyCode::Char('q'), _) => self.quit = true,
       (KeyCode::Up | KeyCode::Left, Step::Color) => self.pick_color(-1),
       (KeyCode::Down | KeyCode::Right, Step::Color) => self.pick_color(1),
@@ -175,11 +173,6 @@ impl App {
         let ask = async { tokio::task::spawn_blocking(music::ask_permission).await? };
         self.spawn(ask, Message::MusicAnswered);
       }
-      Step::Playlist if self.input.as_ref().is_some_and(|links| !links.trim().is_empty()) => {
-        let links = self.input.clone().unwrap_or_default();
-        self.add(&links);
-      }
-      Step::Playlist if self.sources.is_empty() => (),
       Step::Hourly if !self.job => self.install_job(),
       Step::Ipod if !self.warned => self.warned = true,
       Step::Ipod => {
@@ -195,7 +188,7 @@ impl App {
       Step::Ipod if !self.warned => "I have read this",
       Step::Ipod => "done",
       Step::Color => "continue",
-      Step::Playlist if self.input.as_ref().is_some_and(|links| !links.is_empty()) => "add",
+      Step::Library => self.library_enter_does(),
       Step::Hourly if self.installing => "",
       _ if self.done(step) => "continue",
       Step::Spotify if self.login.is_some() => "",
@@ -203,7 +196,6 @@ impl App {
       Step::Music if self.asking => "",
       Step::Music if self.music == Permission::Denied => "open System Settings",
       Step::Music => "ask macOS",
-      Step::Playlist => "",
       Step::Hourly => "turn on",
     }
   }
@@ -217,7 +209,10 @@ impl App {
       Step::Ipod if self.warned => keys.insert(0, ("f", "open Finder")),
       _ => (),
     }
-    if self.settings.set_up {
+    if step == Step::Library {
+      keys = self.library_keys();
+      keys.extend([("tab", if self.done(step) { "continue" } else { "skip" }), ("⇧tab", "back")]);
+    } else if self.settings.set_up {
       keys.push(("1-6", "any step"));
     } else {
       if !self.done(step) {
@@ -232,7 +227,7 @@ impl App {
     if let Some((_, answers)) = &offer {
       keys = answers.to_vec();
     }
-    if step != Step::Playlist && offer.is_none() {
+    if step != Step::Library && offer.is_none() {
       keys.push(("q", "quit"));
     }
     let at = Line::raw(format!("{} of {}", step as usize + 1, Step::ALL.len())).dim();
@@ -250,12 +245,17 @@ impl App {
       frame.buffer_mut().set_style(row, style);
       frame.render_widget(line, row);
     }
+    // below the steps, which leave just enough room for it
+    let under = Rect { x: rail.x, y: rail.y + 7, width: 18, height: 9 };
+    if let Some((_, Some(cover))) = self.pictures.shown().filter(|_| step == Step::Library && rail.height >= 16) {
+      frame.render_widget(Image::new(cover), under);
+    }
     let [title, _, content] =
       Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(content);
     frame.render_widget(Line::raw(step.title()).bold(), title);
     match step {
       Step::Color => self.draw_colors(frame, content),
-      Step::Playlist => self.draw_playlist_step(frame, content),
+      Step::Library => self.draw_library(frame, content),
       _ => frame.render_widget(Paragraph::new(self.step_text(step)).wrap(Wrap { trim: false }), content),
     }
   }
@@ -339,31 +339,9 @@ impl App {
           faint("Your music shows up there after itechno has synced it."),
         ]
       }
-      Step::Color | Step::Playlist => vec![],
+      Step::Color | Step::Library => vec![],
     };
     Text::from(lines)
-  }
-
-  fn draw_playlist_step(&self, frame: &mut Frame, area: Rect) {
-    let [text, _, field, _, list] = Layout::vertical([
-      Constraint::Length(2),
-      Constraint::Length(1),
-      Constraint::Length(1),
-      Constraint::Length(1),
-      Constraint::Min(0),
-    ])
-    .areas(area);
-    let how = "In Spotify, open a playlist, album, track or artist, choose Share, then Copy link. Paste it here.";
-    frame.render_widget(Paragraph::new(how).wrap(Wrap { trim: true }), text);
-    self.draw_input(frame, field);
-    if let Some((text, _)) = self.offer_text() {
-      return frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), list);
-    }
-    let names = self.sources.iter().rev().map(|source| {
-      let name = source.name.clone().unwrap_or_else(|| source.to_string().replace("https://open.spotify.com/", ""));
-      Line::raw(format!("✓ {name}"))
-    });
-    frame.render_widget(Paragraph::new(Text::from_iter(names)), list);
   }
 
   fn draw_colors(&self, frame: &mut Frame, area: Rect) {

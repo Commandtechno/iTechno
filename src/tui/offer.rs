@@ -23,6 +23,9 @@ impl App {
     if !self.logged_in {
       return self.fail("Log in to Spotify first, to see how much music this is.".into());
     }
+    if self.offers.iter().any(|offer| offer.link == link) {
+      return;
+    }
     self.offers.push_back(Offer { link: link.clone(), size: None });
     let (data, wanted) = (self.paths.data.clone(), link.clone());
     self.spawn(async move { sync::size(&data, &wanted).await }, |size| Message::Sized(link, size));

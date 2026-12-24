@@ -96,13 +96,7 @@ impl App {
     if self.input.is_some() {
       match key.code {
         KeyCode::Esc => self.input = None,
-        KeyCode::Enter => {
-          let links = self.input.clone().unwrap_or_default();
-          self.add(&links);
-          // a link that did not work stays, to be corrected
-          self.input.take_if(|links| links.trim().is_empty());
-        }
-        _ => self.type_key(key),
+        _ => self.library_key(key),
       }
       return;
     }
@@ -117,7 +111,7 @@ impl App {
       KeyCode::Down | KeyCode::Char('j') => {
         self.selected = (self.selected + 1).min(self.sources.len().saturating_sub(1));
       }
-      KeyCode::Char('a') => self.input = Some(String::new()),
+      KeyCode::Char('a') => self.open_library(),
       KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => self.removing = !self.sources.is_empty(),
       KeyCode::Char('s') => self.sync(),
       KeyCode::Char('g') => self.open_setup(),
@@ -141,12 +135,40 @@ impl App {
     sources::cover(&self.paths.data, &self.sources.get(self.selected)?.link).map(Picture::Cover)
   }
 
+  /// The library in place of the list.
+  fn draw_add(&self, frame: &mut Frame) {
+    let mut keys = self.library_keys();
+    keys.push(("esc", "back"));
+    if let Some((_, answers)) = self.offer_text() {
+      keys = answers.to_vec();
+    }
+    let status = Line::raw(self.library_count()).dim();
+    let content = self.draw_page(frame, "Add from Spotify", status, &keys, 36);
+    let content = self.draw_cover(frame, content, self.pictures.on(), 4);
+    self.draw_library(frame, content);
+  }
+
+  /// Draws the cover next to the list if there is room, this far down, and returns the area for the rest.
+  fn draw_cover(&self, frame: &mut Frame, content: Rect, on: bool, down: u16) -> Rect {
+    if !on || content.width < 70 || content.height < 12 {
+      return content;
+    }
+    let [left, _, right] =
+      Layout::horizontal([Constraint::Min(0), Constraint::Length(3), Constraint::Length(18)]).areas(content);
+    let [_, right] = Layout::vertical([Constraint::Length(down), Constraint::Length(9)]).areas(right);
+    if let Some((_, Some(cover))) = self.pictures.shown() {
+      frame.render_widget(Image::new(cover), right);
+    }
+    left
+  }
+
   pub fn draw_home(&self, frame: &mut Frame) {
+    if self.input.is_some() {
+      return self.draw_add(frame);
+    }
     let offer = self.offer_text();
     let keys: &[(&str, &str)] = if let Some((_, keys)) = &offer {
       keys
-    } else if self.input.is_some() {
-      &[("enter", "add"), ("esc", "cancel")]
     } else if self.removing {
       &[("y", "remove"), ("any other key", "keep")]
     } else {
@@ -158,18 +180,10 @@ impl App {
       (_, false) => "○ hourly sync off".into(),
     };
     let hourly = if self.job { Line::raw(hourly) } else { Line::raw(hourly).dim() };
-    let mut content = self.draw_page(frame, "", hourly, keys, self.sources.len() as u16 + 13);
+    let content = self.draw_page(frame, "", hourly, keys, self.sources.len() as u16 + 13);
     // next to the list, which keeps its width when what is selected happens to have no cover
     let covers = self.pictures.on() && (self.covers || self.progress.running);
-    if covers && content.width >= 70 && content.height >= 12 {
-      let [left, _, right] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(3), Constraint::Length(18)]).areas(content);
-      let [_, right] = Layout::vertical([Constraint::Length(3), Constraint::Length(9)]).areas(right);
-      if let Some((_, Some(cover))) = self.pictures.shown() {
-        frame.render_widget(Image::new(cover), right);
-      }
-      content = left;
-    }
+    let content = self.draw_cover(frame, content, covers, 3);
     // in a low terminal, the list matters more than the title and the space around it
     let roomy = u16::from(content.height >= 10);
     let [_, title, _, list, _, detail] = Layout::vertical([
@@ -187,7 +201,7 @@ impl App {
     };
     frame.render_widget(Line::from(vec![Span::raw("Your music").bold(), Span::raw(count).dim()]), title);
     if self.sources.is_empty() {
-      let text = ["Nothing to sync yet.", "Paste a Spotify link here: a playlist, album, track or artist."];
+      let text = ["Nothing to sync yet.", "Press a to pick from your Spotify library, or paste a link here."];
       frame.render_widget(Paragraph::new(text.map(|line| Line::raw(line).dim()).to_vec()), list);
     }
     // keeps the selected one in view
@@ -259,11 +273,6 @@ impl App {
   /// Below the list: a question, or what is going on.
   fn draw_detail(&self, frame: &mut Frame, area: Rect) {
     let selected = self.sources.get(self.selected);
-    if self.input.is_some() {
-      let [label, field] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
-      frame.render_widget(Line::raw("Link to a playlist, album, track or artist on Spotify").dim(), label);
-      return self.draw_input(frame, field);
-    }
     let text = if self.removing {
       let name = selected.and_then(|source| source.name.as_deref()).unwrap_or("this");
       let keeps = match selected.is_some_and(|source| source.link.kind.is_list()) {

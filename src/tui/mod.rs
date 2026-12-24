@@ -1,6 +1,7 @@
 //! The interface, which opens without arguments. It shows what the core reports, and has the core do everything.
 
 mod home;
+mod library;
 mod offer;
 mod pictures;
 mod setup;
@@ -26,6 +27,7 @@ use ratatui_image::protocol::Protocol;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
+use crate::library::Library;
 use crate::link::{Kind, Link};
 use crate::music::Permission;
 use crate::paths::Paths;
@@ -33,6 +35,7 @@ use crate::settings::{Color, Settings};
 use crate::sources::Source;
 use crate::{Res, ipod, job, music, settings, sources, spotify, sync};
 use home::Progress;
+use library::Browser;
 use offer::Offer;
 use pictures::{Picture, Pictures};
 use setup::Step;
@@ -76,6 +79,8 @@ enum Message {
   SyncEnded(Result<(), String>),
   LookedUp(Result<(), String>),
   Sized(Link, Result<(String, usize), String>),
+  LibraryLoaded(Result<(spotify::Session, Library), String>),
+  LibraryCover(Link, Option<Vec<u8>>),
   PictureLoaded(Result<(Picture, Option<Protocol>), String>),
   LoginEnded(Result<(), String>),
   JobInstalled(Result<(), String>),
@@ -91,8 +96,9 @@ struct App {
   /// What is on the list.
   sources: Vec<Source>,
   selected: usize,
-  /// The links being typed, while there is a field for them.
+  /// What is typed while the library is open: links, or what to look for in it.
   input: Option<String>,
+  browser: Browser,
   /// Artists that may be added, if the user wants that much music.
   offers: VecDeque<Offer>,
   /// Whether what is selected is about to be removed.
@@ -130,6 +136,7 @@ impl App {
       sources: Vec::new(),
       selected: 0,
       input: None,
+      browser: Browser::default(),
       offers: VecDeque::new(),
       removing: false,
       notice: None,
@@ -180,7 +187,13 @@ impl App {
   }
 
   fn moving(&self) -> bool {
-    self.progress.running || self.login.is_some() || self.installing || self.asking
+    let loading = self.browser.loading && self.input.is_some();
+    self.progress.running
+      || self.login.is_some()
+      || self.installing
+      || self.asking
+      || loading
+      || !self.offers.is_empty()
   }
 
   /// Rereads what can change outside of the interface: the commands and the hourly job work on the same things.
@@ -217,9 +230,12 @@ impl App {
       }
       Input::Paste(text) => {
         self.notice = None;
-        // next to a field for links, the main screen takes them directly
+        // next to the library, the main screen takes links directly
         match &mut self.input {
-          Some(links) => links.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" ")),
+          Some(links) => {
+            links.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+            self.browser.select_first();
+          }
           None if self.setup.is_none() => self.add(&text),
           None => (),
         }
@@ -228,7 +244,7 @@ impl App {
     }
   }
 
-  /// Edits the links being typed.
+  /// Edits what is being typed.
   fn type_key(&mut self, key: KeyEvent) {
     let Some(links) = &mut self.input else { return };
     match key.code {
@@ -254,6 +270,8 @@ impl App {
         }
       }
       Message::Sized(link, size) => self.sized(link, size),
+      Message::LibraryLoaded(result) => self.library_loaded(result),
+      Message::LibraryCover(link, cover) => self.library_cover_loaded(link, cover),
       Message::PictureLoaded(Ok((picture, protocol))) => self.pictures.loaded(picture, protocol),
       Message::PictureLoaded(Err(e)) => self.fail(e),
       Message::LoginEnded(result) => {
@@ -331,6 +349,10 @@ impl App {
       return self.fail(e.to_string());
     }
     self.selected = self.sources.iter().position(|source| source.link == *link).unwrap_or(self.selected);
+    if self.input.is_some() {
+      let name = self.sources.get(self.selected).and_then(|source| source.name.as_deref()).unwrap_or("it");
+      self.notice = Some((format!("Added {name} to what is synced."), false));
+    }
     self.look_up(Message::LookedUp);
   }
 
@@ -363,6 +385,7 @@ impl App {
   /// Loads the picture that belongs on the screen now, if it is another one than before.
   fn load_picture(&mut self) {
     let wanted = match self.setup {
+      None | Some(Step::Library) if self.input.is_some() => self.library_cover(),
       None => self.cover(),
       Some(Step::Color) if self.pictures.real() => Some(Picture::Nano(self.color())),
       Some(_) => None,
@@ -460,21 +483,32 @@ impl App {
       let text = Line::from(vec![Span::raw(mark).bold(), Span::raw(text.as_str())]);
       frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), notice);
     }
-    let keys = keys.iter().flat_map(|(key, does)| [Span::raw(*key).bold(), Span::raw(format!(" {does}   ")).dim()]);
-    frame.render_widget(Paragraph::new(Line::from_iter(keys)).wrap(Wrap { trim: true }), footer);
+    // a key and what it does stay together
+    let mut lines = vec![Line::default()];
+    for (key, does) in keys {
+      let key = Line::from(vec![Span::raw(*key).bold(), Span::raw(format!(" {does}   ")).dim()]);
+      if lines.last().is_some_and(|line| line.width() + key.width() > usize::from(footer.width) + 3) {
+        lines.push(Line::default());
+      }
+      lines.last_mut().into_iter().for_each(|line| line.spans.extend(key.spans.clone()));
+    }
+    frame.render_widget(Paragraph::new(lines), footer);
     content
   }
 
-  /// The field for links, with the terminal's cursor in it.
-  fn draw_input(&self, frame: &mut Frame, area: Rect) {
+  /// The field for links and names, with the terminal's cursor in it.
+  fn draw_input(&self, frame: &mut Frame, area: Rect, hint: &str) {
     let links = self.input.as_deref().unwrap_or_default();
     let room = usize::from(area.width).saturating_sub(4);
-    // links are ASCII, and when they are not, this only shows a little less of them
-    let hidden = links.chars().count().saturating_sub(room);
+    // links are ASCII, but names can be wider
+    let mut hidden = 0;
+    while Span::raw(links.chars().skip(hidden).collect::<String>()).width() > room {
+      hidden += 1;
+    }
     let shown: String = links.chars().skip(hidden).collect();
     let mark = Span::styled("▌ ", self.theme.mark(self.color()));
     let text = match shown.is_empty() {
-      true => Span::raw("https://open.spotify.com/…").dim(),
+      true => Span::raw(hint).dim(),
       false => Span::raw(shown.clone()),
     };
     frame.render_widget(Line::from(vec![mark, text]), area);
@@ -506,7 +540,7 @@ mod tests {
     let paths = Paths::new(home);
     std::fs::create_dir_all(&paths.data).unwrap();
     if set_up {
-      let settings = Settings { color: Some(Color::Purple), ipod: true, set_up };
+      let settings = Settings { color: Some(Color::Purple), ipod: true, set_up, ..Settings::default() };
       settings::save(&paths.data, &settings).unwrap();
     }
     App::new(paths, Theme::detect(), unbounded_channel().0)
@@ -581,6 +615,100 @@ mod tests {
     press(&mut app, KeyCode::Char('y'));
     assert_eq!(app.sources[0].name.as_deref(), Some("Someone"));
     assert!(screen(&app, 80, 24).contains("› Someone  artist"));
+  }
+
+  /// With the made-up library, as if it had been loaded.
+  fn library_app(test: &str) -> App {
+    let mut app = app(&test_folder(test), true);
+    press(&mut app, KeyCode::Char('a'));
+    app.logged_in = true;
+    app.show_library(crate::library::tests::sample());
+    // adding would look up the cover
+    app.progress.running = true;
+    app
+  }
+
+  #[test]
+  fn picks_from_the_library() {
+    let mut app = library_app("picks_from_the_library");
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("› The Paper Lanterns  artist") && shown.contains("Recents"), "{shown}");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.sources[0].name.as_deref(), Some("sunday kitchen"));
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("pinned  ✓") && shown.contains("enter remove"), "{shown}");
+    assert!(shown.contains("✓ Added sunday kitchen") && shown.contains("Playlist by Robin, 12 tracks"), "{shown}");
+    press(&mut app, KeyCode::Enter);
+    assert!(app.sources.is_empty() && app.input.is_some());
+    // letters and numbers go into the field, also those that do something on the main screen
+    "tide 5".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+    assert!(screen(&app, 80, 24).contains("Nothing like this in your library."));
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Backspace);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(
+      app.sources.iter().map(|source| source.name.as_deref()).collect::<Vec<_>>(),
+      [Some("Slow Tide – The Paper Lanterns")]
+    );
+    press(&mut app, KeyCode::Esc);
+    assert!(screen(&app, 80, 24).contains("Your music"));
+  }
+
+  #[test]
+  fn narrows_and_sorts_the_library() {
+    let mut app = library_app("narrows_and_sorts_the_library");
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Right);
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("› Another Harbor") && !shown.contains("sunday kitchen"), "{shown}");
+    let order = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    app.input(Input::Key(order));
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("› Slow Tide") && shown.contains("Recently added"), "{shown}");
+    assert_eq!(settings::load(&app.paths.data).order, crate::library::Order::Added);
+    // without an answer about what was played, there is no order that claims to go by it
+    app.settings.order = crate::library::Order::Recents;
+    app.show_library(Library { has_recents: false, ..crate::library::tests::sample() });
+    for _ in 0..4 {
+      let shown = screen(&app, 80, 24);
+      assert!(!shown.contains("Recents"), "{shown}");
+      app.input(Input::Key(order));
+    }
+  }
+
+  #[test]
+  fn takes_links_in_the_library() {
+    let mut app = library_app("takes_links_in_the_library");
+    app.input(Input::Paste(LINKS.into()));
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("enter add") && !shown.contains("sunday kitchen"), "{shown}");
+    press(&mut app, KeyCode::Enter);
+    assert_eq!((app.sources.len(), app.input.as_deref()), (2, Some("")));
+    assert!(screen(&app, 80, 24).contains("sunday kitchen"));
+  }
+
+  #[test]
+  fn says_why_there_is_no_library() {
+    let mut app = app(&test_folder("says_why_there_is_no_library"), true);
+    press(&mut app, KeyCode::Char('a'));
+    assert!(screen(&app, 80, 24).contains("Not logged in to Spotify."));
+    app.logged_in = true;
+    app.browser.loading = true;
+    assert!(screen(&app, 80, 24).contains("Loading your Spotify library"));
+    app.library_loaded(Err("no network".into()));
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("no network") && shown.contains("enter try again"), "{shown}");
+    app.show_library(Library { missing: vec!["albums", "what is pinned"], ..crate::library::tests::sample() });
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("sunday kitchen") && shown.contains("from Spotify: albums, what is pinned."), "{shown}");
+    app.show_library(Library { entries: Vec::new(), ..crate::library::tests::sample() });
+    assert!(screen(&app, 80, 24).contains("Your Spotify library is empty."));
+    // what was there stays when loading it again fails
+    app.show_library(crate::library::tests::sample());
+    app.library_loaded(Err("no network".into()));
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("sunday kitchen") && shown.contains("! This is not up to date"), "{shown}");
   }
 
   #[test]
@@ -679,13 +807,12 @@ mod tests {
     app.job = true;
     let shown = screen(&app, 80, 24);
     assert!(shown.contains("✓ On.") && shown.contains("t turn off"), "{shown}");
-    // numbers can be part of a link, but not its start
+    // in the library, numbers are part of what to look for
     press(&mut app, KeyCode::Char('4'));
-    assert!(app.setup == Some(Step::Playlist));
-    "x5".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
-    assert_eq!(app.input.as_deref(), Some("x5"));
-    press(&mut app, KeyCode::Backspace);
-    press(&mut app, KeyCode::Backspace);
+    assert!(app.setup == Some(Step::Library));
+    "1x5".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+    assert_eq!(app.input.as_deref(), Some("1x5"));
+    press(&mut app, KeyCode::BackTab);
     press(&mut app, KeyCode::Char('1'));
     assert!(app.setup == Some(Step::Color));
   }
@@ -694,9 +821,10 @@ mod tests {
   fn small_terminals_do_not_break_it() {
     let mut app = app(&test_folder("small_terminals_do_not_break_it"), true);
     app.input(Input::Paste(LINKS.into()));
-    for step in [None, Some(Step::Color), Some(Step::Playlist), Some(Step::Ipod)] {
+    app.show_library(crate::library::tests::sample());
+    for step in [None, Some(Step::Color), Some(Step::Library), Some(Step::Ipod)] {
       app.setup = step;
-      app.input = (step == Some(Step::Playlist)).then(|| LINKS.into());
+      app.input = (step == Some(Step::Library)).then(|| LINKS.into());
       for (width, height) in [(1, 1), (10, 3), (30, 10), (60, 15), (200, 80)] {
         screen(&app, width, height);
       }

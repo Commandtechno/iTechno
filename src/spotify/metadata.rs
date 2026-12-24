@@ -9,6 +9,8 @@ use super::collection;
 use crate::Res;
 use crate::link::{Kind, Link};
 
+pub const LIKED_SONGS: &str = "Liked Songs";
+
 /// What a link leads to.
 pub struct Contents {
   pub name: String,
@@ -44,13 +46,13 @@ pub async fn contents(session: &Session, link: &Link) -> Res<Contents> {
     Kind::Album => {
       let album = Album::get(session, &link.uri()?).await?;
       let tracks: Vec<_> = album.tracks().cloned().collect();
-      let cover = picture(&album.covers, &tracks);
+      let cover = picture(&album.covers).unwrap_or_else(|| first(&tracks));
       Ok(Contents { name: by(&album.name, &album.artists), tracks, cover })
     }
     Kind::Track => {
       let uri = link.uri()?;
       let track = librespot_metadata::Track::get(session, &uri).await?;
-      let cover = picture(&track.album.covers, &[]);
+      let cover = picture(&track.album.covers).unwrap_or(Cover::Tracks(vec![]));
       Ok(Contents { name: by(&track.name, &track.artists), tracks: vec![uri], cover })
     }
     Kind::Artist => artist(session, &link.uri()?).await,
@@ -62,14 +64,18 @@ async fn playlist(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
   let playlist = Playlist::get(session, uri).await?;
   let tracks: Vec<_> = playlist.tracks().filter(|track| matches!(track, SpotifyUri::Track { .. })).cloned().collect();
   let attributes = &playlist.attributes;
-  let cover = if let Some(picture) = attributes.picture_sizes.first() {
-    Cover::Picture(picture.url.clone())
-  } else if !attributes.picture.is_empty() {
-    Cover::Picture(image_url(FileId::from_raw(&attributes.picture)))
-  } else {
-    Cover::Tracks(tracks.iter().take(20).cloned().collect())
-  };
+  let size = attributes.picture_sizes.first().map(|size| size.url.as_str());
+  let cover = playlist_picture(size, &attributes.picture).unwrap_or_else(|| first(&tracks));
   Ok(Contents { name: playlist.name().to_owned(), tracks, cover })
+}
+
+/// The picture of a playlist that has one, by its address or its ID.
+pub fn playlist_picture(url: Option<&str>, id: &[u8]) -> Option<Cover> {
+  match url {
+    Some(url) => Some(Cover::Picture(url.to_owned())),
+    None if !id.is_empty() => Some(Cover::Picture(image_url(FileId::from_raw(id)))),
+    None => None,
+  }
 }
 
 /// The last one liked is the first, as in Spotify.
@@ -78,8 +84,11 @@ async fn liked_songs(session: &Session) -> Res<Contents> {
   saved.retain(|saved| saved.uri.starts_with("spotify:track:"));
   saved.sort_by_key(|saved| std::cmp::Reverse(saved.at));
   let tracks = saved.iter().map(|saved| SpotifyUri::from_uri(&saved.uri)).collect::<Result<_, _>>()?;
-  let cover = Cover::Picture("https://misc.scdn.co/liked-songs/liked-songs-300.jpg".into());
-  Ok(Contents { name: "Liked Songs".into(), tracks, cover })
+  Ok(Contents { name: LIKED_SONGS.into(), tracks, cover: liked_songs_cover() })
+}
+
+pub fn liked_songs_cover() -> Cover {
+  Cover::Picture("https://misc.scdn.co/liked-songs/liked-songs-300.jpg".into())
 }
 
 /// An artist's own albums, singles and EPs. Compilations and releases of others are left out.
@@ -93,8 +102,7 @@ async fn artist(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
   let albums: Vec<Album> = stream::iter(releases).map(get).buffered(8).try_collect().await?;
   let mut seen = HashSet::new();
   let tracks: Vec<_> = albums.iter().flat_map(Album::tracks).filter(|track| seen.insert(*track)).cloned().collect();
-  let portraits = if artist.portraits.is_empty() { &artist.portrait_group } else { &artist.portraits };
-  let cover = picture(portraits, &tracks);
+  let cover = portrait(&artist).unwrap_or_else(|| first(&tracks));
   Ok(Contents { name: artist.name, tracks, cover })
 }
 
@@ -111,11 +119,16 @@ fn largest(images: &Images) -> Option<FileId> {
   images.iter().max_by_key(|image| image.width).map(|image| image.id)
 }
 
-fn picture(images: &Images, tracks: &[SpotifyUri]) -> Cover {
-  match largest(images) {
-    Some(image) => Cover::Picture(image_url(image)),
-    None => Cover::Tracks(tracks.iter().take(20).cloned().collect()),
-  }
+pub fn picture(images: &Images) -> Option<Cover> {
+  largest(images).map(|image| Cover::Picture(image_url(image)))
+}
+
+pub fn portrait(artist: &Artist) -> Option<Cover> {
+  picture(if artist.portraits.is_empty() { &artist.portrait_group } else { &artist.portraits })
+}
+
+fn first(tracks: &[SpotifyUri]) -> Cover {
+  Cover::Tracks(tracks.iter().take(20).cloned().collect())
 }
 
 fn image_url(id: FileId) -> String {
