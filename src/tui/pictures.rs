@@ -24,7 +24,7 @@ static KEPT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, PartialEq)]
 pub enum Picture {
-  /// Of a playlist, in this file.
+  /// Of something on the list, in this file.
   Cover(PathBuf),
   /// Of the track being downloaded.
   Artwork(Arc<Vec<u8>>),

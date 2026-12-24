@@ -1,4 +1,4 @@
-//! The sync itself: finds out what is missing, fetches it, hands it to Music and matches the playlists.
+//! The sync itself: finds out what is missing, fetches it, hands it to Music and matches the playlists there.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 
 use librespot_core::{Session, SpotifyUri};
 
-use crate::{Res, audio, music, playlists, spotify};
+use crate::link::Link;
+use crate::sources::Source;
+use crate::{Res, audio, music, sources, spotify};
 
 /// What a sync tells its caller along the way.
 pub enum Event {
   /// Starting on it. `missing` of its tracks are not in Music yet.
-  Playlist { uri: String, name: String, tracks: usize, missing: usize },
+  Started { link: Link, name: String, tracks: usize, missing: usize },
   /// Downloading it now.
   Track { artist: String, title: String },
   /// The cover of that track, as a JPEG.
@@ -19,9 +21,9 @@ pub enum Event {
   /// Its lyrics could not be looked up, so it goes without.
   NoLyrics { uri: String, error: String },
   TrackFailed { uri: String, error: String },
-  /// Music has the playlist now, with all tracks that did not fail.
-  PlaylistSynced { uri: String },
-  PlaylistFailed { uri: String, error: String },
+  /// Music has all of its tracks now, except for those that failed.
+  Synced { link: Link },
+  Failed { link: Link, error: String },
 }
 
 /// Holds off every other sync, in this program or another, for as long as it is kept.
@@ -33,22 +35,22 @@ fn lock(data: &Path) -> Res<File> {
   }
 }
 
-/// Whether the name or the cover of an added playlist is still to be looked up.
-pub fn is_new(data: &Path, playlist: &playlists::Playlist) -> bool {
-  playlist.name.is_none() || playlists::cover(data, &playlist.uri).is_none()
+/// Whether the name or the cover of something on the list is still to be looked up.
+pub fn is_new(data: &Path, source: &Source) -> bool {
+  source.name.is_none() || sources::cover(data, &source.link).is_none()
 }
 
-/// Looks up the names and covers of new playlists, which also shows whether Spotify has them.
+/// Looks up the names and covers of what is new on the list, which also shows whether Spotify has them.
 pub async fn look_up(data: &Path) -> Res<()> {
   // a running sync looks up what it syncs, and the next one does the rest
   let Ok(_lock) = lock(data) else { return Ok(()) };
   let session = spotify::connect(data).await?;
   let mut result = Ok(());
-  for new in playlists::load(data)?.iter().filter(|playlist| is_new(data, playlist)) {
-    match spotify::playlist(&session, &new.uri).await {
-      Ok(playlist) => {
-        playlists::set_name(data, &new.uri, &playlist.name)?;
-        update_cover(&session, &new.uri, playlist.cover, data);
+  for new in sources::load(data)?.iter().filter(|source| is_new(data, source)) {
+    match spotify::contents(&session, &new.link).await {
+      Ok(contents) => {
+        sources::set_name(data, &new.link, &contents.name)?;
+        update_cover(&session, &new.link, contents.cover, data);
       }
       // the others may still work
       Err(e) => result = Err(e),
@@ -57,31 +59,47 @@ pub async fn look_up(data: &Path) -> Res<()> {
   result
 }
 
-/// Fetches the cover of a playlist if it is on the list and has a new one. That is only for show, so nothing waits for
+/// The name of something, and how many tracks it has. This works during a sync too.
+pub async fn size(data: &Path, link: &Link) -> Res<(String, usize)> {
+  let contents = spotify::contents(&spotify::connect(data).await?, link).await?;
+  Ok((contents.name, contents.tracks.len()))
+}
+
+/// "1 track", or "2 tracks".
+pub fn count(tracks: usize) -> String {
+  format!("{tracks} track{}", if tracks == 1 { "" } else { "s" })
+}
+
+/// How many hours Spotify takes to hand out this many tracks: about 25 at once, and then 120 an hour.
+pub fn hours(tracks: usize) -> usize {
+  tracks.saturating_sub(25).div_ceil(120)
+}
+
+/// Fetches the cover of something if it is on the list and has a new one. That is only for show, so nothing waits for
 /// it or fails without it.
-fn update_cover(session: &Session, uri: &SpotifyUri, cover: spotify::PlaylistCover, data: &Path) {
-  let (session, uri, data) = (session.clone(), uri.clone(), data.to_owned());
+fn update_cover(session: &Session, link: &Link, cover: spotify::Cover, data: &Path) {
+  let (session, link, data) = (session.clone(), link.clone(), data.to_owned());
   tokio::spawn(async move {
-    let file = playlists::cover_file(&data, &uri, &cover)?;
-    if !file.exists() && playlists::load(&data)?.iter().any(|playlist| playlist.uri == uri) {
-      playlists::set_cover(&data, &uri, &file, &spotify::playlist_cover(&session, &cover).await?)?;
+    let file = sources::cover_file(&data, &link, &cover)?;
+    if !file.exists() && sources::load(&data)?.iter().any(|source| source.link == link) {
+      sources::set_cover(&data, &link, &file, &spotify::cover(&session, &cover).await?)?;
     }
     Res::Ok(())
   });
 }
 
-pub async fn sync(playlists: &[SpotifyUri], data: &Path, report: &(impl Fn(Event) + Sync)) -> Res<()> {
+pub async fn sync(links: &[Link], data: &Path, report: &(impl Fn(Event) + Sync)) -> Res<()> {
   let _lock = lock(data)?;
   let session = spotify::connect(data).await?;
   music::open()?;
   let mut library = music::library()?;
 
   let mut failures = 0;
-  for uri in playlists {
-    match sync_playlist(&session, uri, &mut library, data, &mut failures, report).await {
-      Ok(()) => report(Event::PlaylistSynced { uri: uri.to_uri()? }),
+  for link in links {
+    match sync_one(&session, link, &mut library, data, &mut failures, report).await {
+      Ok(()) => report(Event::Synced { link: link.clone() }),
       Err(e) => {
-        report(Event::PlaylistFailed { uri: uri.to_uri()?, error: e.to_string() });
+        report(Event::Failed { link: link.clone(), error: e.to_string() });
         failures += 1;
       }
     }
@@ -93,31 +111,31 @@ pub async fn sync(playlists: &[SpotifyUri], data: &Path, report: &(impl Fn(Event
 }
 
 /// `library` maps the Spotify URI of each synced track to its persistent ID in Music.
-async fn sync_playlist(
+async fn sync_one(
   session: &Session,
-  uri: &SpotifyUri,
+  link: &Link,
   library: &mut HashMap<String, String>,
   data: &Path,
   failures: &mut usize,
   report: &(impl Fn(Event) + Sync),
 ) -> Res<()> {
-  let playlist = spotify::playlist(session, uri).await?;
+  let contents = spotify::contents(session, link).await?;
   let mut missing = HashSet::new();
-  for track in &playlist.tracks {
+  for track in &contents.tracks {
     missing.insert(track.to_uri()?);
   }
   missing.retain(|track| !library.contains_key(track));
-  report(Event::Playlist {
-    uri: uri.to_uri()?,
-    name: playlist.name.clone(),
-    tracks: playlist.tracks.len(),
+  report(Event::Started {
+    link: link.clone(),
+    name: contents.name.clone(),
+    tracks: contents.tracks.len(),
     missing: missing.len(),
   });
   // only for show, so no reason to fail
-  let _ = playlists::set_name(data, uri, &playlist.name);
-  update_cover(session, uri, playlist.cover, data);
+  let _ = sources::set_name(data, link, &contents.name);
+  update_cover(session, link, contents.cover, data);
   let mut wanted = Vec::new();
-  for track in &playlist.tracks {
+  for track in &contents.tracks {
     let track_uri = track.to_uri()?;
     if !library.contains_key(&track_uri) && !session.is_invalid() {
       match add_track(session, track, data, report).await {
@@ -132,7 +150,9 @@ async fn sync_playlist(
     }
     wanted.extend(library.get(&track_uri).cloned());
   }
-  music::mirror(&uri.to_uri()?, &playlist.name, &wanted)?;
+  if link.kind.is_list() {
+    music::mirror(&link.to_string(), &contents.name, &wanted)?;
+  }
   if session.is_invalid() {
     return Err("lost the connection to Spotify".into());
   }
@@ -163,7 +183,7 @@ async fn download(
 ) -> Res<(PathBuf, PathBuf)> {
   let base = folder.join(uri.to_id()?);
   let [ogg, m4a, jpg] = ["ogg", "m4a", "jpg"].map(|extension| base.with_extension(extension));
-  let cover = spotify::cover(session, track).await?;
+  let cover = spotify::artwork(session, track).await?;
   fs::write(&jpg, &cover)?;
   report(Event::Artwork { jpeg: cover });
   fs::write(&ogg, spotify::download(session, uri).await?)?;

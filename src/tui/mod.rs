@@ -1,15 +1,16 @@
 //! The interface, which opens without arguments. It shows what the core reports, and has the core do everything.
 
 mod home;
+mod offer;
 mod pictures;
 mod setup;
 mod theme;
 
+use std::collections::VecDeque;
 use std::io::stdout;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use librespot_core::SpotifyUri;
 use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
   DisableBracketedPaste, EnableBracketedPaste, Event as Input, EventStream, KeyCode, KeyEvent, KeyModifiers,
@@ -25,12 +26,14 @@ use ratatui_image::protocol::Protocol;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
+use crate::link::{Kind, Link};
 use crate::music::Permission;
 use crate::paths::Paths;
-use crate::playlists::Playlist;
 use crate::settings::{Color, Settings};
-use crate::{Res, ipod, job, music, playlists, settings, spotify, sync};
+use crate::sources::Source;
+use crate::{Res, ipod, job, music, settings, sources, spotify, sync};
 use home::Progress;
+use offer::Offer;
 use pictures::{Picture, Pictures};
 use setup::Step;
 use theme::Theme;
@@ -72,6 +75,7 @@ enum Message {
   Sync(sync::Event),
   SyncEnded(Result<(), String>),
   LookedUp(Result<(), String>),
+  Sized(Link, Result<(String, usize), String>),
   PictureLoaded(Result<(Picture, Option<Protocol>), String>),
   LoginEnded(Result<(), String>),
   JobInstalled(Result<(), String>),
@@ -84,17 +88,20 @@ struct App {
   settings: Settings,
   /// The step that the setup is at, while it is open.
   setup: Option<Step>,
-  playlists: Vec<Playlist>,
+  /// What is on the list.
+  sources: Vec<Source>,
   selected: usize,
   /// The links being typed, while there is a field for them.
   input: Option<String>,
-  /// Whether the selected playlist is about to be removed.
+  /// Artists that may be added, if the user wants that much music.
+  offers: VecDeque<Offer>,
+  /// Whether what is selected is about to be removed.
   removing: bool,
   /// The outcome of the last thing that was done, and whether it is bad news.
   notice: Option<(String, bool)>,
   progress: Progress,
   pictures: Pictures,
-  /// Whether any playlist has a cover.
+  /// Whether anything on the list has a cover.
   covers: bool,
   /// Looks up names and covers.
   lookup: Option<JoinHandle<()>>,
@@ -120,9 +127,10 @@ impl App {
       theme,
       settings,
       setup: None,
-      playlists: Vec::new(),
+      sources: Vec::new(),
       selected: 0,
       input: None,
+      offers: VecDeque::new(),
       removing: false,
       notice: None,
       progress: Progress::default(),
@@ -177,13 +185,13 @@ impl App {
 
   /// Rereads what can change outside of the interface: the commands and the hourly job work on the same things.
   fn refresh(&mut self) {
-    match playlists::load(&self.paths.data) {
-      Ok(playlists) => self.playlists = playlists,
+    match sources::load(&self.paths.data) {
+      Ok(sources) => self.sources = sources,
       Err(e) => self.fail(e.to_string()),
     }
-    self.selected = self.selected.min(self.playlists.len().saturating_sub(1));
-    let has_cover = |playlist: &Playlist| playlists::cover(&self.paths.data, &playlist.uri).is_some();
-    self.covers = self.playlists.iter().any(has_cover);
+    self.selected = self.selected.min(self.sources.len().saturating_sub(1));
+    let has_cover = |source: &Source| sources::cover(&self.paths.data, &source.link).is_some();
+    self.covers = self.sources.iter().any(has_cover);
     self.job = job::installed(&self.paths);
     match self.setup {
       Some(Step::Ipod) => self.ipod = ipod::connected(),
@@ -242,9 +250,10 @@ impl App {
       Message::LookedUp(result) => {
         self.refresh();
         if let Err(e) = result {
-          self.fail(format!("Could not look the playlist up on Spotify: {e}"));
+          self.fail(format!("Could not look this up on Spotify: {e}"));
         }
       }
+      Message::Sized(link, size) => self.sized(link, size),
       Message::PictureLoaded(Ok((picture, protocol))) => self.pictures.loaded(picture, protocol),
       Message::PictureLoaded(Err(e)) => self.fail(e),
       Message::LoginEnded(result) => {
@@ -284,7 +293,7 @@ impl App {
   fn spawn<T: 'static>(
     &self,
     work: impl Future<Output = Res<T>> + Send + 'static,
-    message: fn(Result<T, String>) -> Message,
+    message: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
   ) -> JoinHandle<()> {
     let sender = self.sender.clone();
     tokio::spawn(async move {
@@ -293,33 +302,42 @@ impl App {
   }
 
   fn add(&mut self, links: &str) {
-    let mut new = 0;
-    let added = links.split_whitespace().map(playlists::parse).collect::<Res<Vec<_>>>().and_then(|uris| {
-      for uri in uris {
-        new += usize::from(playlists::add(&self.paths.data, &uri)?);
+    let links = match links.split_whitespace().map(Link::parse).collect::<Res<Vec<_>>>() {
+      Ok(links) => links,
+      Err(e) => return self.fail(e.to_string()),
+    };
+    if let Some(input) = &mut self.input {
+      input.clear();
+    }
+    for link in links {
+      let known = self.sources.iter().any(|source| source.link == link);
+      if link.kind == Kind::Artist && !known {
+        self.offer(link);
+      } else {
+        let added = sources::add(&self.paths.data, &link).map(|_| ());
+        self.added(&link, added);
+        if known {
+          self.notice = Some(("Already on the list.".into(), false));
+        }
       }
-      Ok(())
-    });
+    }
+  }
+
+  /// Shows what was just put on the list.
+  fn added(&mut self, link: &Link, result: Res<()>) {
     self.refresh();
-    if let Err(e) = added {
+    if let Err(e) = result {
       return self.fail(e.to_string());
     }
-    if let Some(links) = &mut self.input {
-      links.clear();
-    }
-    if new == 0 {
-      self.notice = Some(("Already on the list.".into(), false));
-      return;
-    }
-    self.selected = self.playlists.len() - 1;
+    self.selected = self.sources.iter().position(|source| source.link == *link).unwrap_or(self.selected);
     self.look_up(Message::LookedUp);
   }
 
   /// Looks up names and covers if some are missing.
   fn look_up(&mut self, message: fn(Result<(), String>) -> Message) {
-    let is_new = |playlist: &Playlist| sync::is_new(&self.paths.data, playlist);
+    let is_new = |source: &Source| sync::is_new(&self.paths.data, source);
     // a sync does this itself
-    if !self.logged_in || self.progress.running || !self.playlists.iter().any(is_new) {
+    if !self.logged_in || self.progress.running || !self.sources.iter().any(is_new) {
       return;
     }
     let (data, last) = (self.paths.data.clone(), self.end_lookup());
@@ -357,19 +375,19 @@ impl App {
     if self.progress.running {
       return;
     }
-    if self.playlists.is_empty() {
-      return self.fail("Add a playlist first.".into());
+    if self.sources.is_empty() {
+      return self.fail("Add something first.".into());
     }
     if !self.logged_in {
       return self.fail("Log in to Spotify first: press g for the setup.".into());
     }
-    let playlists: Vec<SpotifyUri> = self.playlists.iter().map(|playlist| playlist.uri.clone()).collect();
-    self.progress = Progress::start(&playlists);
+    let links: Vec<Link> = self.sources.iter().map(|source| source.link.clone()).collect();
+    self.progress = Progress::start(&links);
     let (data, sender, lookup) = (self.paths.data.clone(), self.sender.clone(), self.end_lookup());
     let report = move |event| _ = sender.send(Message::Sync(event));
     let sync = async move {
       lookup.await;
-      sync::sync(&playlists, &data, &report).await
+      sync::sync(&links, &data, &report).await
     };
     self.spawn(sync, Message::SyncEnded);
   }
@@ -395,7 +413,7 @@ impl App {
   fn uninstall_job(&mut self) {
     let result = job::uninstall(&self.paths).map_err(|e| e.to_string());
     self.refresh();
-    self.tell(result, "Off. Your playlists stay added, for you to sync by hand.");
+    self.tell(result, "Off. What you added stays, for you to sync by hand.");
   }
 
   fn color(&self) -> Color {
@@ -455,7 +473,7 @@ impl App {
     let shown: String = links.chars().skip(hidden).collect();
     let mark = Span::styled("▌ ", self.theme.mark(self.color()));
     let text = match shown.is_empty() {
-      true => Span::raw("https://open.spotify.com/playlist/…").dim(),
+      true => Span::raw("https://open.spotify.com/…").dim(),
       false => Span::raw(shown.clone()),
     };
     frame.render_widget(Line::from(vec![mark, text]), area);
@@ -478,7 +496,8 @@ mod tests {
   use super::*;
   use crate::test_folder;
 
-  const LINKS: &str = "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M spotify:playlist:37i9dQZF1DX0XUsuxWHRQd";
+  const LINKS: &str =
+    "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M spotify:playlist:37i9dQZF1DX0XUsuxWHRQd";
 
   /// The interface on an empty home folder, or one where the setup is done. Nothing here may sync, log in, install the
   /// job or ask for permission: those are real.
@@ -508,9 +527,9 @@ mod tests {
     let mut app = app(&home, true);
     assert!(screen(&app, 80, 24).contains("Nothing to sync yet."));
     app.input(Input::Paste("nonsense".into()));
-    assert!(screen(&app, 80, 24).contains("! Not a playlist link: nonsense"));
+    assert!(screen(&app, 80, 24).contains("! Not a link that can be synced: nonsense"));
     app.input(Input::Paste(LINKS.replace(' ', "\n")));
-    assert_eq!((app.playlists.len(), app.selected), (2, 1));
+    assert_eq!((app.sources.len(), app.selected), (2, 1));
     // typed, with a mistake that stays to be corrected
     press(&mut app, KeyCode::Char('a'));
     "spotify:playlist:x".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
@@ -519,25 +538,58 @@ mod tests {
     press(&mut app, KeyCode::Esc);
     press(&mut app, KeyCode::Char('x'));
     press(&mut app, KeyCode::Char('n'));
-    assert_eq!(app.playlists.len(), 2);
+    assert_eq!(app.sources.len(), 2);
     press(&mut app, KeyCode::Char('x'));
-    assert!(screen(&app, 80, 24).contains("Stop syncing this playlist?"));
+    assert!(screen(&app, 80, 24).contains("Stop syncing this?"));
     press(&mut app, KeyCode::Char('y'));
-    assert_eq!(playlists::load(&Paths::new(&home).data).unwrap().len(), 1);
+    assert_eq!(sources::load(&Paths::new(&home).data).unwrap().len(), 1);
     // the command line works on the same list
-    playlists::remove(&app.paths.data, &app.playlists[0].uri).unwrap();
+    sources::remove(&app.paths.data, &app.sources[0].link).unwrap();
     app.refresh();
-    assert!(app.playlists.is_empty());
+    assert!(app.sources.is_empty());
+  }
+
+  #[tokio::test]
+  async fn asks_before_adding_an_artist() {
+    let mut app = app(&test_folder("asks_before_adding_an_artist"), true);
+    let link = Link::parse("spotify:artist:37i9dQZF1DXcBWIGoYBM5M").unwrap();
+    app.input(Input::Paste(link.to_string()));
+    assert!(screen(&app, 80, 24).contains("! Log in to Spotify first"));
+    // the login that is not there makes the real answer an error, which has nobody to go to here
+    app.logged_in = true;
+    let offer = |app: &mut App, size: Result<(String, usize), String>| {
+      app.input(Input::Paste(link.to_string()));
+      assert!(screen(app, 80, 24).contains("Counting the tracks of this artist"));
+      app.message(Message::Sized(link.clone(), size));
+    };
+    offer(&mut app, Err("no".into()));
+    offer(&mut app, Ok(("Someone".into(), 274)));
+    assert!(app.sources.is_empty());
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("Add Someone, with 274 tracks?") && shown.contains("can take 3 hours"), "{shown}");
+    // typing on does neither
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Char('n'));
+    assert!(app.sources.is_empty() && app.offers.is_empty());
+    app.input(Input::Paste(link.to_string()));
+    press(&mut app, KeyCode::Esc);
+    app.message(Message::Sized(link.clone(), Ok(("Someone".into(), 274))));
+    assert!(app.offers.is_empty(), "it was cancelled");
+    app.input(Input::Paste(link.to_string()));
+    app.message(Message::Sized(link.clone(), Ok(("Someone".into(), 274))));
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.sources[0].name.as_deref(), Some("Someone"));
+    assert!(screen(&app, 80, 24).contains("› Someone  artist"));
   }
 
   #[test]
   fn shows_progress() {
     let mut app = app(&test_folder("shows_progress"), true);
     app.input(Input::Paste(LINKS.into()));
-    let uris: Vec<SpotifyUri> = app.playlists.iter().map(|playlist| playlist.uri.clone()).collect();
-    let [one, two] = [&uris[0], &uris[1]].map(|uri| uri.to_string());
-    app.progress = Progress::start(&uris);
-    let started = sync::Event::Playlist { uri: one.clone(), name: "One".into(), tracks: 9, missing: 4 };
+    let links: Vec<Link> = app.sources.iter().map(|source| source.link.clone()).collect();
+    let [one, two] = [&links[0], &links[1]].map(Link::clone);
+    app.progress = Progress::start(&links);
+    let started = sync::Event::Started { link: one.clone(), name: "One".into(), tracks: 9, missing: 4 };
     app.message(Message::Sync(started));
     for title in ["First", "Second"] {
       app.message(Message::Sync(sync::Event::Track { artist: "Someone".into(), title: title.into() }));
@@ -546,8 +598,8 @@ mod tests {
     assert!(shown.contains("━━━━────────────  1 of 4 new") && shown.contains("waiting"), "{shown}");
     assert!(shown.contains("Second – Someone"), "{shown}");
     app.message(Message::Sync(sync::Event::TrackFailed { uri: "spotify:track:x".into(), error: "no".into() }));
-    app.message(Message::Sync(sync::Event::PlaylistSynced { uri: one }));
-    app.message(Message::Sync(sync::Event::PlaylistFailed { uri: two, error: "Spotify does not have it".into() }));
+    app.message(Message::Sync(sync::Event::Synced { link: one }));
+    app.message(Message::Sync(sync::Event::Failed { link: two, error: "Spotify does not have it".into() }));
     app.message(Message::SyncEnded(Err("2 failed, the next sync tries again".into())));
     let shown = screen(&app, 80, 24);
     assert!(shown.contains("8 of 9 tracks !") && shown.contains("not synced !"), "{shown}");
@@ -560,9 +612,9 @@ mod tests {
     app.pictures = pictures::tests::blocks();
     app.input(Input::Paste(LINKS.into()));
     let blocks = |app: &App, width, height| screen(app, width, height).matches(['▀', '▄']).count();
-    let (data, uri) = (app.paths.data.clone(), app.playlists[1].uri.clone());
-    let file = playlists::cover_file(&data, &uri, &"cover").unwrap();
-    playlists::set_cover(&data, &uri, &file, &pictures::tests::png(0)).unwrap();
+    let (data, link) = (app.paths.data.clone(), app.sources[1].link.clone());
+    let file = sources::cover_file(&data, &link, &"cover").unwrap();
+    sources::set_cover(&data, &link, &file, &pictures::tests::png(0)).unwrap();
     app.refresh();
     let (picture, protocol) = app.pictures.want(app.cover()).unwrap()();
     app.message(Message::PictureLoaded(Ok((picture, protocol))));
