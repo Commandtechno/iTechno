@@ -7,6 +7,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Paragraph, Wrap};
+use ratatui_image::Image;
 
 use super::theme::{ink, wallpaper};
 use super::{App, Message};
@@ -340,7 +341,12 @@ impl App {
   fn draw_colors(&self, frame: &mut Frame, area: Rect) {
     let [picture, _, names] =
       Layout::horizontal([Constraint::Length(12), Constraint::Length(5), Constraint::Length(20)]).areas(area);
-    frame.render_widget(self.nano(), picture);
+    match self.pictures.shown() {
+      Some((_, Some(nano))) => frame.render_widget(Image::new(nano), picture),
+      // there in a moment
+      None if self.pictures.real() => (),
+      _ => frame.render_widget(self.nano(), picture),
+    }
     let [_, names] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(names);
     for (row, color) in names.rows().zip(Color::ALL) {
       let chosen = color == self.color();

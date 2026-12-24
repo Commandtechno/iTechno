@@ -45,7 +45,7 @@ pub fn wallpaper(color: settings::Color) -> Rgb {
 }
 
 pub struct Theme {
-  true_color: bool,
+  pub true_color: bool,
 }
 
 impl Theme {

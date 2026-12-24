@@ -3,14 +3,16 @@
 
 use std::fmt;
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use librespot_core::SpotifyUri;
 
 use crate::Res;
 
 const FILE: &str = "playlists.txt";
+const COVERS: &str = "covers";
 
 pub struct Playlist {
   pub uri: SpotifyUri,
@@ -63,11 +65,14 @@ pub fn add(data: &Path, uri: &SpotifyUri) -> Res<bool> {
 
 /// Returns whether it was there.
 pub fn remove(data: &Path, uri: &SpotifyUri) -> Res<bool> {
-  edit(data, |list| {
+  let removed = edit(data, |list| {
     let before = list.len();
     list.retain(|playlist| playlist.uri != *uri);
     list.len() < before
-  })
+  })?;
+  // only for show, so no reason to fail
+  let _ = cover(data, uri).map(fs::remove_file);
+  Ok(removed)
 }
 
 /// Notes the name of a playlist, if it is on the list.
@@ -80,6 +85,32 @@ pub fn set_name(data: &Path, uri: &SpotifyUri, name: &str) -> Res<()> {
     }
     _ => false,
   })?;
+  Ok(())
+}
+
+/// The file with the cover of a playlist, once something has looked it up. It is another one when the cover changes.
+pub fn cover(data: &Path, uri: &SpotifyUri) -> Option<PathBuf> {
+  let start = format!("{}-", uri.to_id().ok()?);
+  let mut files = fs::read_dir(data.join(COVERS)).ok()?.filter_map(Result::ok);
+  Some(files.find(|file| file.file_name().to_string_lossy().starts_with(&start))?.path())
+}
+
+/// Where the cover that was made from this belongs.
+pub fn cover_file(data: &Path, uri: &SpotifyUri, made_from: &impl Hash) -> Res<PathBuf> {
+  let mut hasher = DefaultHasher::new();
+  made_from.hash(&mut hasher);
+  Ok(data.join(COVERS).join(format!("{}-{:016x}.jpg", uri.to_id()?, hasher.finish())))
+}
+
+/// Saves the cover of a playlist in place of the one before.
+pub fn set_cover(data: &Path, uri: &SpotifyUri, file: &Path, jpeg: &[u8]) -> Res<()> {
+  let old = cover(data, uri).filter(|old| old != file);
+  fs::create_dir_all(data.join(COVERS))?;
+  // as a whole or not at all, as the program can end at any time
+  let new = data.join(COVERS).join(format!("{}.new", uri.to_id()?));
+  fs::write(&new, jpeg)?;
+  fs::rename(&new, file)?;
+  old.map_or(Ok(()), fs::remove_file)?;
   Ok(())
 }
 
@@ -145,6 +176,22 @@ mod tests {
     assert_eq!(lines(&data), [format!("{ONE}  Late night drive")]);
     set_name(&data, &one, "").unwrap();
     assert_eq!(lines(&data), [ONE]);
+  }
+
+  #[test]
+  fn keeps_the_last_cover() {
+    let data = test_folder("keeps_the_last_cover");
+    let [one, two] = [ONE, TWO].map(|link| parse(link).unwrap());
+    assert_eq!(cover(&data, &one), None);
+    for made_from in ["a", "b", "b"] {
+      let file = cover_file(&data, &one, &made_from).unwrap();
+      set_cover(&data, &one, &file, made_from.as_bytes()).unwrap();
+      assert_eq!(cover(&data, &one), Some(file));
+    }
+    assert_eq!(fs::read(cover(&data, &one).unwrap()).unwrap(), b"b");
+    assert_eq!((cover(&data, &two), fs::read_dir(data.join(COVERS)).unwrap().count()), (None, 1));
+    remove(&data, &one).unwrap();
+    assert_eq!(cover(&data, &one), None);
   }
 
   #[test]

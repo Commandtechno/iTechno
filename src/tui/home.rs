@@ -1,6 +1,7 @@
 //! The main screen: the playlists, and what can be done with them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use librespot_core::SpotifyUri;
 use ratatui::Frame;
@@ -9,8 +10,10 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
+use ratatui_image::Image;
 
 use super::App;
+use super::pictures::Picture;
 use crate::playlists::{self, Playlist};
 use crate::sync::Event;
 
@@ -24,6 +27,8 @@ pub struct Progress {
   current: String,
   /// The track being downloaded.
   track: Option<String>,
+  /// Its cover.
+  artwork: Option<Arc<Vec<u8>>>,
   without_lyrics: usize,
 }
 
@@ -56,6 +61,7 @@ impl Progress {
     if let Event::Playlist { uri, .. } | Event::PlaylistSynced { uri } | Event::PlaylistFailed { uri, .. } = &event {
       self.current = uri.clone();
       self.track = None;
+      self.artwork = None;
     }
     let state = self.playlists.entry(self.current.clone()).or_default();
     match event {
@@ -66,6 +72,7 @@ impl Progress {
         state.started += 1;
         self.track = Some(format!("{title} – {artist}"));
       }
+      Event::Artwork { jpeg } => self.artwork = Some(Arc::new(jpeg)),
       Event::NoLyrics { .. } => self.without_lyrics += 1,
       Event::TrackFailed { .. } => state.failed += 1,
       Event::PlaylistSynced { .. } => state.stage = Stage::Synced,
@@ -76,6 +83,7 @@ impl Progress {
   pub fn end(&mut self) {
     self.running = false;
     self.track = None;
+    self.artwork = None;
     self.playlists.retain(|_, state| !matches!(state.stage, Stage::Waiting | Stage::Syncing));
   }
 }
@@ -128,6 +136,14 @@ impl App {
     self.tell(removed, "Removed. Music keeps what it has of it.");
   }
 
+  /// The cover of what is being downloaded, or else of the selected playlist.
+  pub fn cover(&self) -> Option<Picture> {
+    if let Some(artwork) = &self.progress.artwork {
+      return Some(Picture::Artwork(artwork.clone()));
+    }
+    playlists::cover(&self.paths.data, &self.playlists.get(self.selected)?.uri).map(Picture::Cover)
+  }
+
   pub fn draw_home(&self, frame: &mut Frame) {
     let keys: &[(&str, &str)] = if self.input.is_some() {
       &[("enter", "add"), ("esc", "cancel")]
@@ -142,7 +158,18 @@ impl App {
       (_, false) => "○ hourly sync off".into(),
     };
     let hourly = if self.job { Line::raw(hourly) } else { Line::raw(hourly).dim() };
-    let content = self.draw_page(frame, "", hourly, keys, self.playlists.len() as u16 + 13);
+    let mut content = self.draw_page(frame, "", hourly, keys, self.playlists.len() as u16 + 13);
+    // next to the list, which keeps its width when the selected playlist happens to have no cover
+    let covers = self.pictures.on() && (self.covers || self.progress.running);
+    if covers && content.width >= 70 && content.height >= 12 {
+      let [left, _, right] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(3), Constraint::Length(18)]).areas(content);
+      let [_, right] = Layout::vertical([Constraint::Length(3), Constraint::Length(9)]).areas(right);
+      if let Some((_, Some(cover))) = self.pictures.shown() {
+        frame.render_widget(Image::new(cover), right);
+      }
+      content = left;
+    }
     // in a low terminal, the list matters more than the title and the space around it
     let roomy = u16::from(content.height >= 10);
     let [_, title, _, list, _, detail] = Layout::vertical([
@@ -229,10 +256,13 @@ impl App {
       vec![Line::raw(format!("Stop syncing {name}?")).bold(), Line::raw("Music keeps the playlist and its tracks.").dim()]
     } else if self.progress.running {
       let track = self.progress.track.as_deref().unwrap_or("Looking for changes");
-      vec![
-        Line::raw(format!("{} {track}", self.spinner())),
-        Line::raw("  Spotify allows about 120 tracks an hour. It is safe to quit.").dim(),
-      ]
+      let mut text = vec![Line::raw(format!("{} {track}", self.spinner()))];
+      let [speed, quit] = ["  Spotify allows about 120 tracks an hour.", "It is safe to quit."];
+      match area.width {
+        ..62 => text.extend([Line::raw(speed).dim(), Line::raw(format!("  {quit}")).dim()]),
+        _ => text.push(Line::raw(format!("{speed} {quit}")).dim()),
+      }
+      text
     } else {
       let state = selected.and_then(|playlist| self.progress.playlists.get(&playlist.uri.to_string()));
       match state {
