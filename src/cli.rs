@@ -1,6 +1,5 @@
 //! The command line, which is also what the background job runs.
 
-use std::fs;
 use std::io::IsTerminal;
 use std::path::Path;
 
@@ -10,7 +9,8 @@ use crate::paths::Paths;
 use crate::sync::Event;
 use crate::{Res, job, playlists, spotify, sync};
 
-const USAGE: &str = "Usage: itechno add PLAYLIST_LINK...      add Spotify playlists to the ones to sync
+const USAGE: &str = "Usage: itechno                           open the interface, in a terminal
+       itechno add PLAYLIST_LINK...      add Spotify playlists to the ones to sync
        itechno remove PLAYLIST_LINK...   stop syncing these; Music keeps what it has of them
        itechno list                      show the added playlists
        itechno sync                      sync all added playlists to the Music library now
@@ -19,14 +19,11 @@ const USAGE: &str = "Usage: itechno add PLAYLIST_LINK...      add Spotify playli
        itechno uninstall                 stop the hourly sync; the playlists stay added";
 const NO_PLAYLISTS: &str = "No playlists yet. Add one with: itechno add PLAYLIST_LINK";
 
-pub async fn start() -> Res<()> {
-  let args: Vec<String> = std::env::args().skip(1).collect();
+pub async fn start(args: &[String], paths: &Paths) -> Res<()> {
   let args: Vec<&str> = args.iter().map(String::as_str).collect();
-  let paths = Paths::new(Path::new(&std::env::var("HOME")?));
-  fs::create_dir_all(&paths.data)?;
   match args.as_slice() {
-    ["add", links @ ..] if !links.is_empty() => add(&parse_links(links)?, &paths),
-    ["remove", links @ ..] if !links.is_empty() => remove(&parse_links(links)?, &paths),
+    ["add", links @ ..] if !links.is_empty() => add(&parse_links(links)?, paths),
+    ["remove", links @ ..] if !links.is_empty() => remove(&parse_links(links)?, paths),
     ["list"] => {
       let list = playlists::load(&paths.data)?;
       list.iter().for_each(|playlist| println!("{playlist}"));
@@ -51,12 +48,12 @@ pub async fn start() -> Res<()> {
       // the background job cannot ask for a login: have one that works before it first runs
       log_in(&paths.data).await?;
       spotify::connect(&paths.data).await?;
-      job::install(&paths)?;
+      job::install(paths)?;
       println!("Installed: syncing now and then every hour. Log: {}", paths.log.display());
       Ok(())
     }
     ["uninstall"] => {
-      job::uninstall(&paths)?;
+      job::uninstall(paths)?;
       println!("Uninstalled. The playlists stay added, for: itechno sync");
       Ok(())
     }
@@ -112,10 +109,11 @@ async fn log_in(data: &Path) -> Res<()> {
 
 fn print(event: Event) {
   match event {
-    Event::Playlist { name, tracks } => println!("{name}: {tracks} tracks"),
+    Event::Playlist { name, tracks, .. } => println!("{name}: {tracks} tracks"),
     Event::Track { artist, title } => println!("  {artist} - {title}"),
     Event::NoLyrics { uri, error } => eprintln!("  {uri}: no lyrics: {error}"),
     Event::TrackFailed { uri, error } => eprintln!("  {uri}: {error}"),
     Event::PlaylistFailed { uri, error } => eprintln!("{uri}: {error}"),
+    Event::PlaylistSynced { .. } => (),
   }
 }
