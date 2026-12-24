@@ -83,6 +83,8 @@ struct App {
   /// The outcome of the last thing that was done, and whether it is bad news.
   notice: Option<(String, bool)>,
   progress: Progress,
+  /// Looks up the names of added playlists.
+  lookup: Option<JoinHandle<()>>,
   logged_in: bool,
   login: Option<JoinHandle<()>>,
   job: bool,
@@ -111,6 +113,7 @@ impl App {
       removing: false,
       notice: None,
       progress: Progress::default(),
+      lookup: None,
       logged_in: spotify::has_login(&paths.data).unwrap_or(false),
       login: None,
       job: false,
@@ -285,8 +288,23 @@ impl App {
     self.selected = self.playlists.len() - 1;
     // a sync notes the names itself
     if self.logged_in && !self.progress.running {
-      let data = self.paths.data.clone();
-      self.spawn(async move { sync::look_up_names(&data).await }, Message::NamesLookedUp);
+      let (data, last) = (self.paths.data.clone(), self.end_lookup());
+      let look_up = async move {
+        last.await;
+        sync::look_up_names(&data).await
+      };
+      self.lookup = Some(self.spawn(look_up, Message::NamesLookedUp));
+    }
+  }
+
+  /// Stops looking up names, which holds off every sync. The next lookup or sync does what is left.
+  fn end_lookup(&mut self) -> impl Future<Output = ()> + use<> {
+    let lookup = self.lookup.take();
+    async {
+      if let Some(lookup) = lookup {
+        lookup.abort();
+        let _ = lookup.await;
+      }
     }
   }
 
@@ -302,9 +320,13 @@ impl App {
     }
     let playlists: Vec<SpotifyUri> = self.playlists.iter().map(|playlist| playlist.uri.clone()).collect();
     self.progress = Progress::start(&playlists);
-    let (data, sender) = (self.paths.data.clone(), self.sender.clone());
+    let (data, sender, lookup) = (self.paths.data.clone(), self.sender.clone(), self.end_lookup());
     let report = move |event| _ = sender.send(Message::Sync(event));
-    self.spawn(async move { sync::sync(&playlists, &data, &report).await }, Message::SyncEnded);
+    let sync = async move {
+      lookup.await;
+      sync::sync(&playlists, &data, &report).await
+    };
+    self.spawn(sync, Message::SyncEnded);
   }
 
   fn install_job(&mut self) {
@@ -315,8 +337,10 @@ impl App {
       return self.fail("Log in to Spotify first: the hourly sync cannot ask for it.".into());
     }
     self.installing = true;
-    let paths = self.paths.clone();
+    let (paths, lookup) = (self.paths.clone(), self.end_lookup());
     let install = async move {
+      // the job syncs as soon as it is there
+      lookup.await;
       spotify::connect(&paths.data).await?;
       job::install(&paths)
     };
@@ -401,6 +425,7 @@ impl App {
 #[cfg(test)]
 mod tests {
   use std::path::Path;
+  use std::sync::Arc;
 
   use ratatui::Terminal;
   use ratatui::backend::TestBackend;
@@ -482,6 +507,20 @@ mod tests {
     let shown = screen(&app, 80, 24);
     assert!(shown.contains("8 of 9 tracks !") && shown.contains("not synced !"), "{shown}");
     assert!(shown.contains("Spotify does not have it") && shown.contains("! 2 failed"), "{shown}");
+  }
+
+  #[tokio::test]
+  async fn a_lookup_makes_way_for_a_sync() {
+    let mut app = app(&test_folder("a_lookup_makes_way_for_a_sync"), true);
+    // stands for the lock that a sync needs
+    let lock = Arc::new(());
+    let held = lock.clone();
+    app.lookup = Some(tokio::spawn(async move {
+      std::future::pending::<()>().await;
+      drop(held);
+    }));
+    app.end_lookup().await;
+    assert_eq!(Arc::strong_count(&lock), 1);
   }
 
   #[test]
