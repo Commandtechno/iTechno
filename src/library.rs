@@ -81,7 +81,7 @@ impl Order {
     match self {
       Order::Recents => recent(b).cmp(&recent(a)),
       Order::Added => b.added.cmp(&a.added),
-      Order::Alphabetical => Ordering::Equal,
+      Order::Alphabetical => name(a).cmp(&name(b)).then(a.place.cmp(&b.place)),
       Order::Creator => creator(a).cmp(&creator(b)).then(a.place.cmp(&b.place)),
     }
     .then_with(|| name(a).cmp(&name(b)))
@@ -222,6 +222,11 @@ pub mod tests {
     library.entries[0].by = None;
     library.sort(Order::Creator);
     assert_eq!(names(&library, None, ""), ["a garden", "Another Day", "The Zoo"]);
+    // the same name twice goes by place too, whatever the order was before
+    library.entries[1].name = "A Garden".into();
+    library.entries.reverse();
+    library.sort(Order::Alphabetical);
+    assert_eq!(names(&library, None, ""), ["a garden", "A Garden", "The Zoo"]);
   }
 
   #[test]
