@@ -6,6 +6,7 @@ use librespot_metadata::image::Images;
 use librespot_metadata::{Album, Artist, Metadata, Playlist};
 
 use super::collection;
+use super::recordings::Release;
 use crate::Res;
 use crate::link::{Kind, Link};
 
@@ -16,6 +17,8 @@ pub struct Contents {
   pub name: String,
   pub tracks: Vec<SpotifyUri>,
   pub cover: Cover,
+  /// What the tracks are on, if this is an artist.
+  pub releases: Vec<Release>,
 }
 
 /// What a cover is made from. While this stays the same, so does the cover.
@@ -47,13 +50,13 @@ pub async fn contents(session: &Session, link: &Link) -> Res<Contents> {
       let album = Album::get(session, &link.uri()?).await?;
       let tracks: Vec<_> = album.tracks().cloned().collect();
       let cover = picture(&album.covers).unwrap_or_else(|| first(&tracks));
-      Ok(Contents { name: by(&album.name, &album.artists), tracks, cover })
+      Ok(Contents { name: by(&album.name, &album.artists), tracks, cover, releases: vec![] })
     }
     Kind::Track => {
       let uri = link.uri()?;
       let track = librespot_metadata::Track::get(session, &uri).await?;
       let cover = picture(&track.album.covers).unwrap_or(Cover::Tracks(vec![]));
-      Ok(Contents { name: by(&track.name, &track.artists), tracks: vec![uri], cover })
+      Ok(Contents { name: by(&track.name, &track.artists), tracks: vec![uri], cover, releases: vec![] })
     }
     Kind::Artist => artist(session, &link.uri()?).await,
   }
@@ -66,7 +69,7 @@ async fn playlist(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
   let attributes = &playlist.attributes;
   let size = attributes.picture_sizes.first().map(|size| size.url.as_str());
   let cover = playlist_picture(size, &attributes.picture).unwrap_or_else(|| first(&tracks));
-  Ok(Contents { name: playlist.name().to_owned(), tracks, cover })
+  Ok(Contents { name: playlist.name().to_owned(), tracks, cover, releases: vec![] })
 }
 
 /// The picture of a playlist that has one, by its address or its ID.
@@ -84,7 +87,7 @@ async fn liked_songs(session: &Session) -> Res<Contents> {
   saved.retain(|saved| saved.uri.starts_with("spotify:track:"));
   saved.sort_by_key(|saved| std::cmp::Reverse(saved.at));
   let tracks = saved.iter().map(|saved| SpotifyUri::from_uri(&saved.uri)).collect::<Result<_, _>>()?;
-  Ok(Contents { name: LIKED_SONGS.into(), tracks, cover: liked_songs_cover() })
+  Ok(Contents { name: LIKED_SONGS.into(), tracks, cover: liked_songs_cover(), releases: vec![] })
 }
 
 pub fn liked_songs_cover() -> Cover {
@@ -103,7 +106,8 @@ async fn artist(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
   let mut seen = HashSet::new();
   let tracks: Vec<_> = albums.iter().flat_map(Album::tracks).filter(|track| seen.insert(*track)).cloned().collect();
   let cover = portrait(&artist).unwrap_or_else(|| first(&tracks));
-  Ok(Contents { name: artist.name, tracks, cover })
+  let releases = albums.iter().map(Release::new).collect::<Res<_>>()?;
+  Ok(Contents { name: artist.name, tracks, cover, releases })
 }
 
 /// The name of a release or track with its main artist, as names alone say little in a list.

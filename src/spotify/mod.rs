@@ -6,10 +6,12 @@ mod library;
 mod login;
 mod lyrics;
 mod metadata;
+mod recordings;
 
-pub use download::download;
+pub use download::{Unavailable, download};
 pub use library::{entry_cover, library};
 pub use librespot_core::Session;
 pub use login::{connect, has_login, log_in};
 pub use lyrics::lyrics;
-pub use metadata::{Cover, Track, artwork, contents, cover, track};
+pub use metadata::{Contents, Cover, Track, artwork, contents, cover, track};
+pub use recordings::recordings;

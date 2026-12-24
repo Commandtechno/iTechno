@@ -43,7 +43,10 @@ itechno uninstall                      # stop that; what was added stays
   match each Spotify one and Liked Songs. Albums, tracks and artists get none: Music already groups them. Whatever is
   taken off a playlist or removed with `remove` stays in the library, and what several things share is downloaded once.
 - **Artists**: their albums, singles and EPs, and new ones as they come out. Compilations and releases of others are left
-  out. itechno says how many tracks that is before it adds them.
+  out. A recording that is on several of these, going by its ISRC, comes once: from the album, else from the EP, else
+  from the single, and from the earlier release of two alike. One that was synced from a single stays when the album
+  comes out. itechno says how many tracks that is before it adds them. Albums and tracks that you add yourself are
+  always complete.
 - **Hourly sync**: always syncs what was added by then, so `add` and `remove` need no new `install`. Only one sync
   runs at a time: one that starts during another stops right away, and leaves its work to the next.
 - **Lyrics**: plain text from Spotify, in the file itself, where Music and iPods show them. A track without any, or
