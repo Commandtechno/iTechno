@@ -361,24 +361,24 @@ impl App {
     };
     let screen = wallpaper(self.color());
     let [bezel, button, screen, icon] = [bezel, button, screen, ink(screen)].map(|rgb| self.theme.color(rgb));
-    let edge = || Span::styled("█", Style::new().fg(accent));
+    let edge = |text: &'static str| Span::styled(text, Style::new().fg(accent));
     let front = |text: &'static str| Span::styled(text, Style::new().fg(screen).bg(bezel));
-    let row = |inside: Vec<Span<'static>>| Line::from_iter([vec![edge()], inside, vec![edge()]].concat());
+    let row = |inside: Vec<Span<'static>>| Line::from_iter([vec![edge("█")], inside, vec![edge("█")]].concat());
     let blank = || row(vec![front(" "), Span::styled("        ", Style::new().bg(screen)), front(" ")]);
     let icons = || row(vec![front(" "), Span::styled("  ●  ●  ", Style::new().fg(icon).bg(screen)), front(" ")]);
     let button = |text: &'static str| row(vec![Span::styled(text, Style::new().fg(button).bg(bezel))]);
     Text::from(vec![
-      Line::styled("▗▄▄▄▄▄▄▄▄▄▄▖", Style::new().fg(accent)),
+      Line::from(edge("▗▄▄▄▄▄▄▄▄▄▄▖")),
       row(vec![front(" ▄▄▄▄▄▄▄▄ ")]),
-      blank(),
       icons(),
       blank(),
       icons(),
       blank(),
+      icons(),
       row(vec![front(" ▀▀▀▀▀▀▀▀ ")]),
       button("    ▄▄    "),
       button("    ▀▀    "),
-      Line::styled("▝▀▀▀▀▀▀▀▀▀▀▘", Style::new().fg(accent)),
+      Line::from(vec![edge("▜"), edge("▄▄▄▄▄▄▄▄▄▄").bg(bezel), edge("▛")]),
     ])
   }
 }
