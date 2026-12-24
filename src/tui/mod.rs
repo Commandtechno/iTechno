@@ -112,6 +112,8 @@ struct App {
   covers: bool,
   /// Looks up names and covers.
   lookup: Option<JoinHandle<()>>,
+  /// What was just added and is part of that.
+  added: Vec<Link>,
   logged_in: bool,
   login: Option<JoinHandle<()>>,
   job: bool,
@@ -145,6 +147,7 @@ impl App {
       pictures: Pictures::none(),
       covers: false,
       lookup: None,
+      added: Vec::new(),
       logged_in: spotify::has_login(&paths.data).unwrap_or(false),
       login: None,
       job: false,
@@ -170,7 +173,7 @@ impl App {
     let mut frames = tokio::time::interval(Duration::from_millis(100));
     let mut seconds = tokio::time::interval(Duration::from_secs(1));
     // whatever was added elsewhere, which can wait if it does not work now
-    self.look_up(|_| Message::LookedUp(Ok(())));
+    self.look_up(None);
     while !self.quit {
       self.load_picture();
       terminal.draw(|frame| self.draw(frame))?;
@@ -358,22 +361,28 @@ impl App {
       let name = self.sources.get(self.selected).and_then(|source| source.name.as_deref()).unwrap_or("it");
       self.notice = Some((format!("Added {name} to what is synced."), false));
     }
-    self.look_up(Message::LookedUp);
+    self.look_up(Some(link));
   }
 
-  /// Looks up names and covers if some are missing.
-  fn look_up(&mut self, message: fn(Result<(), String>) -> Message) {
+  /// Looks up names and covers if some are missing, and says so if that fails for what was just added.
+  fn look_up(&mut self, added: Option<&Link>) {
     let is_new = |source: &Source| sync::is_new(&self.paths.data, source);
     // a sync does this itself
     if !self.logged_in || self.progress.running || !self.sources.iter().any(is_new) {
       return;
     }
-    let (data, last) = (self.paths.data.clone(), self.end_lookup());
+    // this starts over with what the last one did not get to
+    if self.lookup.as_ref().is_none_or(JoinHandle::is_finished) {
+      self.added.clear();
+    }
+    self.added.extend(added.cloned());
+    let (data, added, last) = (self.paths.data.clone(), self.added.clone(), self.end_lookup());
     let look_up = async move {
       last.await;
-      sync::look_up(&data).await
+      let result = sync::look_up(&data, &added).await;
+      if added.is_empty() { Ok(()) } else { result }
     };
-    self.lookup = Some(self.spawn(look_up, message));
+    self.lookup = Some(self.spawn(look_up, Message::LookedUp));
   }
 
   /// Stops looking up names and covers, which holds off every sync. The next lookup or sync does what is left.
@@ -781,6 +790,27 @@ mod tests {
     }));
     app.end_lookup().await;
     assert_eq!(Arc::strong_count(&lock), 1);
+  }
+
+  #[tokio::test]
+  async fn reports_only_on_what_was_just_added() {
+    let mut app = app(&test_folder("reports_only_on_what_was_just_added"), true);
+    let links = ["M", "N", "P"].map(|end| Link::parse(&format!("spotify:album:37i9dQZF1DXcBWIGoYBM5{end}")).unwrap());
+    links.iter().for_each(|link| _ = sources::add(&app.paths.data, link).unwrap());
+    app.refresh();
+    app.logged_in = true;
+    // the second one interrupts the lookup of the first
+    app.look_up(Some(&links[0]));
+    app.look_up(Some(&links[1]));
+    assert_eq!(app.added, links[..2]);
+    // as a sync does, which then reports on them itself
+    app.end_lookup().await;
+    app.look_up(Some(&links[2]));
+    assert_eq!(app.added, links[2..]);
+    // and one that has ended
+    app.lookup.as_mut().unwrap().await.unwrap();
+    app.look_up(None);
+    assert!(app.added.is_empty());
   }
 
   #[test]
