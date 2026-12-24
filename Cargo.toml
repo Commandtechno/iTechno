@@ -12,4 +12,6 @@ librespot-core = "0.8.0"
 # Bonjour instead of the default libmdns, which does not get along with the system mDNSResponder
 librespot-discovery = { version = "0.8.0", default-features = false, features = ["native-tls", "with-dns-sd"] }
 librespot-metadata = "0.8.0"
+mp4ameta = "0.13"
+serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
