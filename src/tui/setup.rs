@@ -8,7 +8,6 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::theme::{ink, wallpaper};
 use super::{App, Message};
 use crate::music::{self, Permission};
 use crate::settings::Color;
@@ -353,19 +352,17 @@ impl App {
 
   /// An iPod nano in the chosen color. Characters are about twice as high as wide, so this is as slim as the real one.
   fn nano(&self) -> Text<'static> {
-    let accent = self.theme.accent(self.color());
     // only the slate one is black around the screen
     let (bezel, button) = match self.color() {
       Color::Slate => ([0x12, 0x12, 0x14], [0x3a, 0x3a, 0x3e]),
       _ => ([0xf2, 0xf2, 0xf4], [0xc8, 0xc8, 0xcc]),
     };
-    let screen = wallpaper(self.color());
-    let [bezel, button, screen, icon] = [bezel, button, screen, ink(screen)].map(|rgb| self.theme.color(rgb));
-    let edge = |text: &'static str| Span::styled(text, Style::new().fg(accent));
+    let [bezel, button] = [bezel, button].map(|rgb| self.theme.color(rgb));
+    let edge = |text: &'static str| Span::styled(text, Style::new().fg(self.theme.accent(self.color())));
     let front = |text: &'static str| Span::styled(text, Style::new().fg(button).bg(bezel));
     let row = |inside: Vec<Span<'static>>| Line::from_iter([vec![edge("█")], inside, vec![edge("█")]].concat());
     let shown = |text: &'static str| {
-      let text = Span::styled(text, Style::new().fg(icon).bg(screen));
+      let text = Span::styled(text, self.theme.filled(self.color()));
       row(vec![front(" "), text, front(" ")])
     };
     let blank = || shown("        ");
