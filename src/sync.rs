@@ -42,20 +42,38 @@ pub fn is_new(data: &Path, source: &Source) -> bool {
   source.name.is_none() || sources::cover(data, &source.link).is_none()
 }
 
-/// Looks up the names and covers of what is new on the list, which also shows whether Spotify has them.
-pub async fn look_up(data: &Path) -> Res<()> {
+/// Looks up the names and covers of what is new on the list, which also shows whether Spotify has them. Fails if it does
+/// not have one of those that were just `added`.
+pub async fn look_up(data: &Path, added: &[Link]) -> Res<()> {
   // a running sync looks up what it syncs, and the next one does the rest
   let Ok(_lock) = lock(data) else { return Ok(()) };
   let session = spotify::connect(data).await?;
+  let ask = |link: Link| {
+    let session = session.clone();
+    async move {
+      let contents = spotify::contents(&session, &link).await?;
+      Ok((contents.name, contents.cover))
+    }
+  };
+  look_up_each(data, added, ask, |link, cover| update_cover(&session, link, cover, data)).await
+}
+
+async fn look_up_each<F: Future<Output = Res<(String, spotify::Cover)>>>(
+  data: &Path,
+  added: &[Link],
+  ask: impl Fn(Link) -> F,
+  update_cover: impl Fn(&Link, spotify::Cover),
+) -> Res<()> {
   let mut result = Ok(());
   for new in sources::load(data)?.iter().filter(|source| is_new(data, source)) {
-    match spotify::contents(&session, &new.link).await {
-      Ok(contents) => {
-        sources::set_name(data, &new.link, &contents.name)?;
-        update_cover(&session, &new.link, contents.cover, data);
+    match ask(new.link.clone()).await {
+      Ok((name, cover)) => {
+        sources::set_name(data, &new.link, &name)?;
+        update_cover(&new.link, cover);
       }
-      // the others may still work
-      Err(e) => result = Err(e),
+      Err(e) if added.contains(&new.link) => result = Err(e),
+      // what was on the list before fails every time, which says nothing about the others
+      Err(_) => (),
     }
   }
   result
@@ -250,6 +268,30 @@ mod tests {
     assert_eq!(synced(&[other], &library), None);
     library.insert(album.to_uri().unwrap(), "from the album".into());
     assert_eq!(synced(&versions, &library).unwrap(), "from the album");
+  }
+
+  #[tokio::test]
+  async fn a_lookup_fails_only_for_what_was_added() {
+    let data = test_folder("a_lookup_fails_only_for_what_was_added");
+    let [gone, good] = ["M", "N"].map(|end| Link::parse(&format!("spotify:album:37i9dQZF1DXcBWIGoYBM5{end}")).unwrap());
+    let ask = |link: Link| {
+      let found = if link == gone { Err("gone".into()) } else { Ok(("Good".into(), spotify::Cover::Tracks(vec![]))) };
+      async { found }
+    };
+    let look_up = |added: &[Link]| {
+      let added = added.to_vec();
+      let data = &data;
+      async move { look_up_each(data, &added, ask, |_, _| ()).await.map_err(|e| e.to_string()) }
+    };
+    sources::add(&data, &gone).unwrap();
+    assert_eq!(look_up(std::slice::from_ref(&gone)).await, Err("gone".into()));
+    sources::add(&data, &good).unwrap();
+    assert_eq!(look_up(std::slice::from_ref(&good)).await, Ok(()));
+    // both at once, where the one that works comes last
+    assert_eq!(look_up(&[gone.clone(), good.clone()]).await, Err("gone".into()));
+    assert_eq!(look_up(&[]).await, Ok(()));
+    let names: Vec<_> = sources::load(&data).unwrap().into_iter().map(|source| source.name).collect();
+    assert_eq!(names, [None, Some("Good".into())]);
   }
 
   /// Goes as far as Music would take over: ITECHNO_TRACK=spotify:track:ID cargo test --locked -- --ignored --nocapture
