@@ -9,19 +9,24 @@ use librespot_audio::{AudioDecrypt, AudioFile};
 use librespot_core::{FileId, Session, SpotifyUri};
 use librespot_metadata::audio::{AudioFileFormat, AudioFiles, AudioItem};
 
+use super::metadata::Cover;
 use crate::Res;
 
 /// Spotify does not have this, or not in the user's country, or not yet. Trying again soon does not help.
 #[derive(Debug)]
-pub struct Unavailable(pub &'static str);
+pub struct Unavailable {
+  pub why: &'static str,
+  /// The name and the cover, if Spotify has at least those.
+  pub about: Option<(String, Cover)>,
+}
 
 impl Unavailable {
-  pub const TRACK: Unavailable = Unavailable("not available on Spotify");
+  pub const TRACK: Unavailable = Unavailable { why: "not available on Spotify", about: None };
 }
 
 impl fmt::Display for Unavailable {
   fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-    f.write_str(self.0)
+    f.write_str(self.why)
   }
 }
 

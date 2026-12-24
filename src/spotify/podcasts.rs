@@ -11,36 +11,44 @@ use crate::Res;
 
 /// How many episodes of a show are synced, as many have hundreds.
 const NEWEST: usize = 5;
-const AUDIOBOOK: Unavailable =
-  Unavailable("This is an audiobook. Those cannot be synced, as Spotify does not hand them out");
-const NOT_THERE: Unavailable = Unavailable("Spotify does not have this, or not in your country");
+const AUDIOBOOK: &str = "This is an audiobook. Those cannot be synced, as Spotify does not hand them out";
+const NOT_THERE: Unavailable = Unavailable { why: "Spotify does not have this, or not in your country", about: None };
 
 /// A show, with its newest episodes that Spotify has the audio of, the newest first.
 pub async fn show(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
   let show: Show = get(session, uri).await?;
-  if show.is_audiobook {
-    return Err(AUDIOBOOK.into());
-  }
-  let episodes = batch::<Episode>(session, &ends(&show.episodes)).await?.into_iter().flatten().collect();
+  let episodes = if show.is_audiobook { vec![] } else { batch(session, &ends(&show.episodes)).await? };
+  Ok(show_contents(show, episodes.into_iter().flatten().collect())?)
+}
+
+fn show_contents(show: Show, episodes: Vec<Episode>) -> Result<Contents, Unavailable> {
   let tracks = newest(episodes);
-  if tracks.is_empty() && !show.episodes.is_empty() {
-    return Err(Unavailable("This podcast is hosted outside of Spotify, which does not have its audio").into());
-  }
   let cover = picture(&show.covers).unwrap_or(Cover::Tracks(vec![]));
-  Ok(Contents { name: show.name, tracks, cover, releases: vec![] })
+  let why = if show.is_audiobook {
+    AUDIOBOOK
+  } else if tracks.is_empty() && !show.episodes.is_empty() {
+    "This podcast is hosted outside of Spotify, which does not have its audio"
+  } else {
+    return Ok(Contents { name: show.name, tracks, cover, releases: vec![] });
+  };
+  Err(Unavailable { why, about: Some((show.name, cover)) })
 }
 
 pub async fn episode(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
-  let episode: Episode = get(session, uri).await?;
-  if episode.is_audiobook_chapter {
-    return Err(AUDIOBOOK.into());
-  }
-  if ogg(&episode.audio).is_none() {
-    return Err(Unavailable("This episode is hosted outside of Spotify, which does not have its audio").into());
-  }
-  let cover = picture(&episode.covers).unwrap_or(Cover::Tracks(vec![]));
+  Ok(episode_contents(uri, get(session, uri).await?)?)
+}
+
+fn episode_contents(uri: &SpotifyUri, episode: Episode) -> Result<Contents, Unavailable> {
   let name = format!("{} – {}", episode.name, episode.show_name);
-  Ok(Contents { name, tracks: vec![uri.clone()], cover, releases: vec![] })
+  let cover = picture(&episode.covers).unwrap_or(Cover::Tracks(vec![]));
+  let why = if episode.is_audiobook_chapter {
+    AUDIOBOOK
+  } else if ogg(&episode.audio).is_none() {
+    "This episode is hosted outside of Spotify, which does not have its audio"
+  } else {
+    return Ok(Contents { name, tracks: vec![uri.clone()], cover, releases: vec![] });
+  };
+  Err(Unavailable { why, about: Some((name, cover)) })
 }
 
 /// An episode as Music gets it, where the show takes the place of the artist and the album.
@@ -117,6 +125,44 @@ pub mod tests {
     assert_eq!(newest(episodes), ids(&[9, 7, 6, 5, 4]));
     assert_eq!(newest(vec![episode(2, 2, true), episode(3, 3, true)]), ids(&[3, 2]));
     assert!(newest(vec![episode(1, 1, false)]).is_empty());
+  }
+
+  /// Made up too, with this many episodes.
+  fn show(is_audiobook: bool, episodes: u8) -> Show {
+    let mut show = proto::Show::new();
+    show.set_gid(vec![1; 16]);
+    show.set_name("Tide Tables".into());
+    show.set_is_audiobook(is_audiobook);
+    let mut image = proto::Image::new();
+    image.set_file_id(vec![7; 20]);
+    show.cover_image.mut_or_insert_default().image.push(image);
+    for id in 0..episodes {
+      let mut episode = proto::Episode::new();
+      episode.set_gid(vec![id; 16]);
+      show.episode.push(episode);
+    }
+    Show::try_from(&show).unwrap()
+  }
+
+  #[test]
+  fn keeps_the_name_and_cover_of_what_cannot_be_synced() {
+    let cover = Cover::Picture(format!("https://i.scdn.co/image/{}", "07".repeat(20)));
+    let refused = |contents: Result<Contents, Unavailable>| {
+      let e = contents.err().unwrap();
+      (e.why, e.about.unwrap())
+    };
+    let elsewhere = refused(show_contents(show(false, 1), vec![episode(1, 1, false)]));
+    assert!(elsewhere.0.starts_with("This podcast is hosted outside of Spotify"));
+    assert_eq!(elsewhere.1, ("Tide Tables".into(), cover.clone()));
+    assert_eq!(refused(show_contents(show(true, 1), vec![])), (AUDIOBOOK, ("Tide Tables".into(), cover)));
+    // that is only empty
+    assert!(show_contents(show(false, 0), vec![]).unwrap_or_else(|e| panic!("{e}")).tracks.is_empty());
+
+    let uri = episode(1, 1, true).id;
+    let elsewhere = refused(episode_contents(&uri, episode(1, 1, false)));
+    assert!(elsewhere.0.starts_with("This episode is hosted outside of Spotify"));
+    assert_eq!(elsewhere.1.0, "Day 1 – Tide Tables");
+    assert_eq!(episode_contents(&uri, episode(1, 1, true)).unwrap_or_else(|e| panic!("{e}")).tracks, [uri]);
   }
 
   #[test]

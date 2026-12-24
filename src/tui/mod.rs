@@ -703,7 +703,10 @@ mod tests {
     let mut library = crate::library::tests::sample();
     let link = Link::parse("spotify:show:37i9dQZF1DXcBWIGoYBM5M").unwrap();
     (library.entries[0].link, library.entries[0].name) = (link.clone(), "Tide Tables".into());
+    library.entries[7].link = Link::parse("spotify:episode:37i9dQZF1DXcBWIGoYBM5M").unwrap();
     app.show_library(library);
+    // as many as the list of all has, which is without the episode
+    assert!(screen(&app, 80, 24).contains("7 in your library"));
     press(&mut app, KeyCode::Left);
     app.looked_closer(link, Some(spotify::Details { tracks: Some(5), cover: None }), false);
     let shown = screen(&app, 80, 24);

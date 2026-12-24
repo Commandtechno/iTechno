@@ -246,7 +246,8 @@ impl App {
   pub fn library_count(&self) -> String {
     match &self.browser.library {
       Some(_) if self.browser.loading => format!("{} loading", self.spinner()),
-      Some(library) => format!("{} in your library", library.entries.len()),
+      // as many as there are on the list of all
+      Some(library) => format!("{} in your library", library.filter(None, "").len()),
       None => String::new(),
     }
   }
