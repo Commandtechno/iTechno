@@ -41,15 +41,25 @@ pub fn install(paths: &Paths) -> Res<()> {
   if installed(paths) {
     uninstall(paths)?;
   }
+  let domain = launchd_domain()?;
   fs::create_dir_all(paths.job.parent().ok_or("no parent folder")?)?;
   fs::write(&paths.job, definition(&std::env::current_exe()?, &paths.log))?;
-  run(Command::new("launchctl").arg("bootstrap").arg(launchd_domain()?).arg(&paths.job))?;
-  Ok(())
+  let loaded = run(Command::new("launchctl").arg("bootstrap").arg(domain).arg(&paths.job));
+  if loaded.is_err() {
+    // the file is what tells that the job is there
+    let _ = fs::remove_file(&paths.job);
+  }
+  loaded.map(|_| ())
 }
 
 pub fn uninstall(paths: &Paths) -> Res<()> {
-  // fails when the job is not loaded, which is just as well
-  let _ = run(Command::new("launchctl").arg("bootout").arg(format!("{}/{NAME}", launchd_domain()?)));
+  let job = format!("{}/{NAME}", launchd_domain()?);
+  // this also fails when the job is not loaded, which is just as well
+  if let Err(e) = run(Command::new("launchctl").arg("bootout").arg(&job))
+    && run(Command::new("launchctl").arg("print").arg(&job)).is_ok()
+  {
+    return Err(e);
+  }
   match fs::remove_file(&paths.job) {
     Err(e) if e.kind() == ErrorKind::NotFound => Err("The hourly sync is not installed".into()),
     removed => Ok(removed?),

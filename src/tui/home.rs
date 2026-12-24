@@ -120,12 +120,6 @@ impl App {
       KeyCode::Char('a') => self.input = Some(String::new()),
       KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => self.removing = !self.sources.is_empty(),
       KeyCode::Char('s') => self.sync(),
-      KeyCode::Char('h') if self.job => self.uninstall_job(),
-      KeyCode::Char('h') => self.install_job(),
-      KeyCode::Char('c') => {
-        let color = self.color().step(1);
-        self.change_settings(|settings| settings.color = Some(color));
-      }
       KeyCode::Char('g') => self.open_setup(),
       KeyCode::Char('q') => self.quit = true,
       _ => (),
@@ -156,15 +150,7 @@ impl App {
     } else if self.removing {
       &[("y", "remove"), ("any other key", "keep")]
     } else {
-      &[
-        ("a", "add"),
-        ("x", "remove"),
-        ("s", "sync"),
-        ("h", "hourly sync"),
-        ("c", "color"),
-        ("g", "setup"),
-        ("q", "quit"),
-      ]
+      &[("a", "add"), ("x", "remove"), ("s", "sync"), ("g", "setup"), ("q", "quit")]
     };
     let hourly = match (self.installing, self.job) {
       (true, _) => format!("{} hourly sync", self.spinner()),

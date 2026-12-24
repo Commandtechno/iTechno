@@ -15,7 +15,7 @@ use ratatui_image::protocol::Protocol;
 use ratatui_image::protocol::kitty::Kitty;
 use ratatui_image::{FilterType, Resize};
 
-use super::theme::{Theme, wallpaper};
+use super::theme::{Theme, accent};
 use crate::settings::Color;
 use crate::{Res, ipod};
 
@@ -47,7 +47,7 @@ impl Picture {
       Picture::Nano(color) => {
         let mut nano = image::load_from_memory(&ipod::picture(*color)?)?;
         // its screen is off in the picture
-        let [r, g, b] = wallpaper(*color);
+        let [r, g, b] = accent(*color);
         imageops::replace(&mut nano, &RgbaImage::from_pixel(195, 350, Rgba([r, g, b, 255])), 158, 44);
         // without the empty space around it
         nano.crop_imm(128, 7, 254, 493)
@@ -191,7 +191,7 @@ pub mod tests {
       // they are Apple's, so they may be gone one day
       let Ok(image) = picture.load() else { continue };
       assert_eq!((image.width(), image.height()), (254, 493));
-      assert_eq!(image.to_rgb8().get_pixel(127, 200).0, wallpaper(color));
+      assert_eq!(image.to_rgb8().get_pixel(127, 200).0, accent(color));
       assert_eq!(encode(&image, picture.size(), &Picker::halfblocks()).unwrap().size(), picture.size());
     }
   }

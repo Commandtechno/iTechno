@@ -9,7 +9,6 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui_image::Image;
 
-use super::theme::{ink, wallpaper};
 use super::{App, Message};
 use crate::music::{self, Permission};
 use crate::settings::Color;
@@ -52,10 +51,16 @@ impl Step {
 }
 
 impl App {
-  /// Opens at the first step that is not done, or at the start if all are.
+  /// Opens at the first step that is not done, or at the start if all are. After the first time, that leaves out what
+  /// may well stay undone.
   pub fn open_setup(&mut self) {
     self.music = music::permission(false);
-    let step = Step::ALL.into_iter().find(|step| !self.done(*step)).unwrap_or(Step::Color);
+    let missing = |step: &Step| match step {
+      Step::Hourly | Step::Ipod if self.settings.set_up => false,
+      Step::Music if self.settings.set_up && self.music == Permission::Unknown => false,
+      _ => !self.done(*step),
+    };
+    let step = Step::ALL.into_iter().find(missing).unwrap_or(Step::Color);
     self.go_to(step);
   }
 
@@ -124,10 +129,15 @@ impl App {
         }
       }
       (KeyCode::Enter, _) => self.setup_enter(step),
+      // no link starts with a number
+      (KeyCode::Char(number @ '1'..='6'), _) if self.input.as_ref().is_none_or(String::is_empty) => {
+        self.go_to(Step::ALL[number as usize - '1' as usize]);
+      }
       (_, Step::Playlist) => self.type_key(key),
       (KeyCode::Char('q'), _) => self.quit = true,
       (KeyCode::Up | KeyCode::Left, Step::Color) => self.pick_color(-1),
       (KeyCode::Down | KeyCode::Right, Step::Color) => self.pick_color(1),
+      (KeyCode::Char('t'), Step::Hourly) if self.job && !self.installing => self.uninstall_job(),
       (KeyCode::Char('f'), Step::Ipod) if self.warned => {
         if let Err(e) = ipod::open_finder() {
           self.fail(e.to_string());
@@ -186,6 +196,7 @@ impl App {
       Step::Ipod => "done",
       Step::Color => "continue",
       Step::Playlist if self.input.as_ref().is_some_and(|links| !links.is_empty()) => "add",
+      Step::Hourly if self.installing => "",
       _ if self.done(step) => "continue",
       Step::Spotify if self.login.is_some() => "",
       Step::Spotify => "try again",
@@ -198,19 +209,25 @@ impl App {
   }
 
   pub fn draw_setup(&self, step: Step, frame: &mut Frame) {
-    let mut keys = vec![("enter", self.enter_does(step)), ("tab", "skip"), ("⇧tab", "back"), ("esc", "close")];
+    let mut keys = vec![("enter", self.enter_does(step))];
     keys.retain(|(_, does)| !does.is_empty());
     match step {
-      Step::Color => {
-        keys.retain(|(_, does)| *does != "back");
-        keys.insert(0, ("↑ ↓", "choose"));
-      }
+      Step::Color => keys.insert(0, ("↑ ↓", "choose")),
+      Step::Hourly if self.job && !self.installing => keys.push(("t", "turn off")),
       Step::Ipod if self.warned => keys.insert(0, ("f", "open Finder")),
       _ => (),
     }
-    if self.done(step) {
-      keys.retain(|(key, _)| *key != "tab");
+    if self.settings.set_up {
+      keys.push(("1-6", "any step"));
+    } else {
+      if !self.done(step) {
+        keys.push(("tab", "skip"));
+      }
+      if step != Step::Color {
+        keys.push(("⇧tab", "back"));
+      }
     }
+    keys.push(("esc", "close"));
     let offer = self.offer_text();
     if let Some((_, answers)) = &offer {
       keys = answers.to_vec();
@@ -222,10 +239,10 @@ impl App {
     let content = self.draw_page(frame, "Setup", at, &keys, 0);
     let [_, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(content);
     let [rail, _, content] =
-      Layout::horizontal([Constraint::Length(16), Constraint::Length(4), Constraint::Min(30)]).areas(content);
+      Layout::horizontal([Constraint::Length(17), Constraint::Length(3), Constraint::Min(30)]).areas(content);
     for (row, each) in rail.rows().zip(Step::ALL) {
       let mark = if self.done(each) { "✓" } else { "·" };
-      let line = Line::raw(format!(" {mark} {}", each.name()));
+      let line = Line::raw(format!(" {} {mark} {}", each as usize + 1, each.name()));
       let (line, style) = match each == step {
         true => (line.bold(), self.theme.filled(self.color())),
         false => (line.dim(), Style::new()),
@@ -295,7 +312,7 @@ impl App {
           (_, false) => Line::raw("Off.").bold(),
         },
         gap(),
-        faint("This is optional. You can always sync by hand, and turn this on or off later."),
+        faint("This is optional. You can always sync by hand, and come back here to turn it on or off."),
       ],
       Step::Ipod if !self.warned => vec![
         Line::raw("! The first sync erases the music on the iPod.").bold(),
@@ -370,19 +387,17 @@ impl App {
 
   /// An iPod nano in the chosen color. Characters are about twice as high as wide, so this is as slim as the real one.
   fn nano(&self) -> Text<'static> {
-    let accent = self.theme.accent(self.color());
     // only the slate one is black around the screen
     let (bezel, button) = match self.color() {
       Color::Slate => ([0x12, 0x12, 0x14], [0x3a, 0x3a, 0x3e]),
       _ => ([0xf2, 0xf2, 0xf4], [0xc8, 0xc8, 0xcc]),
     };
-    let screen = wallpaper(self.color());
-    let [bezel, button, screen, icon] = [bezel, button, screen, ink(screen)].map(|rgb| self.theme.color(rgb));
-    let edge = |text: &'static str| Span::styled(text, Style::new().fg(accent));
+    let [bezel, button] = [bezel, button].map(|rgb| self.theme.color(rgb));
+    let edge = |text: &'static str| Span::styled(text, Style::new().fg(self.theme.accent(self.color())));
     let front = |text: &'static str| Span::styled(text, Style::new().fg(button).bg(bezel));
     let row = |inside: Vec<Span<'static>>| Line::from_iter([vec![edge("█")], inside, vec![edge("█")]].concat());
     let shown = |text: &'static str| {
-      let text = Span::styled(text, Style::new().fg(icon).bg(screen));
+      let text = Span::styled(text, self.theme.filled(self.color()));
       row(vec![front(" "), text, front(" ")])
     };
     let blank = || shown("        ");
