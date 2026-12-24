@@ -2,7 +2,8 @@ use std::path::Path;
 
 use futures_util::StreamExt;
 use librespot_core::cache::Cache;
-use librespot_core::{Session, SessionConfig};
+use librespot_core::error::ErrorKind;
+use librespot_core::{Error, Session, SessionConfig};
 use librespot_discovery::{DeviceType, Discovery};
 
 use crate::Res;
@@ -25,10 +26,19 @@ pub async fn connect(data: &Path) -> Res<Session> {
   let cache = cache(data)?;
   let credentials = cache.credentials().ok_or("Not logged in to Spotify")?;
   let session = Session::new(config(), Some(cache));
-  session.connect(credentials, true).await.map_err(|e| {
-    format!("Cannot log in to Spotify: {e}. If this persists, delete {}/credentials.json", data.display())
-  })?;
+  session.connect(credentials, true).await.map_err(|e| no_connection(&e, data))?;
   Ok(session)
+}
+
+/// Only a login that Spotify refuses is worth deleting, not one that it could not be asked about.
+fn no_connection(error: &Error, data: &Path) -> String {
+  match error.kind {
+    ErrorKind::PermissionDenied | ErrorKind::Unauthenticated => format!(
+      "Spotify refuses the saved login: {error}. If this persists, delete {}/credentials.json and log in again",
+      data.display()
+    ),
+    _ => format!("Cannot connect to Spotify: {error}"),
+  }
 }
 
 /// Shows up in the Spotify app's device picker, calls `waiting`, and saves the login of whoever selects it.
@@ -44,4 +54,18 @@ pub async fn log_in(data: &Path, waiting: impl FnOnce()) -> Res<()> {
   session.connect(credentials, true).await?;
   discovery.shutdown().await;
   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn keeps_the_login_when_offline() {
+    let data = Path::new("/data");
+    let offline = no_connection(&Error::unavailable("no network"), data);
+    assert!(offline.starts_with("Cannot connect to Spotify: ") && !offline.contains("delete"), "{offline}");
+    let refused = no_connection(&Error::permission_denied("bad credentials"), data);
+    assert!(refused.contains("delete /data/credentials.json"), "{refused}");
+  }
 }

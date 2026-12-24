@@ -24,6 +24,8 @@ pub enum Event {
   /// Music has all of its tracks now, except for those that failed.
   Synced { link: Link },
   Failed { link: Link, error: String },
+  /// Spotify refuses to say what is on it for now, because it was asked too much. The next sync tries again.
+  Postponed { link: Link },
 }
 
 /// Holds off every other sync, in this program or another, for as long as it is kept.
@@ -62,9 +64,15 @@ pub async fn look_up(data: &Path) -> Res<()> {
 /// The name of something, and how many tracks it has. This works during a sync too.
 pub async fn size(data: &Path, link: &Link) -> Res<(String, usize)> {
   let session = spotify::connect(data).await?;
-  let contents = spotify::contents(&session, link).await?;
-  let tracks = spotify::recordings(&session, &contents).await?.len();
-  Ok((contents.name, tracks))
+  let size = async {
+    let contents = spotify::contents(&session, link).await?;
+    let tracks = spotify::recordings(&session, &contents).await?.len();
+    Res::Ok((contents.name, tracks))
+  };
+  match size.await {
+    Err(e) if spotify::is_refusal(&*e) => Err("it was asked too much. Try again in a minute".into()),
+    size => size,
+  }
 }
 
 /// "1 track", or "2 tracks".
@@ -100,6 +108,8 @@ pub async fn sync(links: &[Link], data: &Path, report: &(impl Fn(Event) + Sync))
   for link in links {
     match sync_one(&session, link, &mut library, data, &mut failures, report).await {
       Ok(()) => report(Event::Synced { link: link.clone() }),
+      // on its own, waiting is all it takes
+      Err(e) if spotify::is_refusal(&*e) => report(Event::Postponed { link: link.clone() }),
       Err(e) => {
         report(Event::Failed { link: link.clone(), error: e.to_string() });
         failures += 1;

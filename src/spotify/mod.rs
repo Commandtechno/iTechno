@@ -1,5 +1,6 @@
 //! Spotify, through librespot.
 
+mod batch;
 mod collection;
 mod download;
 mod library;
@@ -8,6 +9,7 @@ mod lyrics;
 mod metadata;
 mod recordings;
 
+pub use batch::is_refusal;
 pub use download::{Unavailable, download};
 pub use library::{entry_cover, library};
 pub use librespot_core::Session;
