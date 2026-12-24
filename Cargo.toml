@@ -1,0 +1,15 @@
+[package]
+name = "itechno"
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+description = "Keeps Spotify playlists in the Mac's Music library"
+
+[dependencies]
+futures-util = "0.3"
+librespot-audio = "0.8.0"
+librespot-core = "0.8.0"
+# Bonjour instead of the default libmdns, which does not get along with the system mDNSResponder
+librespot-discovery = { version = "0.8.0", default-features = false, features = ["native-tls", "with-dns-sd"] }
+librespot-metadata = "0.8.0"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
