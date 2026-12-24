@@ -27,6 +27,23 @@ fn accent(color: settings::Color) -> Rgb {
   rgb
 }
 
+/// The home screen of each iPod nano, as its firmware has it.
+pub fn wallpaper(color: settings::Color) -> Rgb {
+  use settings::Color::*;
+  let rgb: u32 = match color {
+    Slate => 0x3b3b3b,
+    Silver => 0xababa1,
+    Purple => 0xbf6d93,
+    Pink => 0xf76a52,
+    Yellow => 0xbfbf00,
+    Green => 0x5bad53,
+    Blue => 0x008a96,
+    Red => 0xc70007,
+  };
+  let [_, rgb @ ..] = rgb.to_be_bytes();
+  rgb
+}
+
 pub struct Theme {
   true_color: bool,
 }
@@ -59,8 +76,8 @@ impl Theme {
   }
 }
 
-/// Black or white, whichever is easier to read on this.
-fn ink(background: Rgb) -> Rgb {
+/// Black or white, whichever is easier to see on this.
+pub fn ink(background: Rgb) -> Rgb {
   if contrast(BLACK, background) > contrast(WHITE, background) { BLACK } else { WHITE }
 }
 
@@ -102,6 +119,16 @@ mod tests {
       let text = format!("text {full:.1}, in 256 colors {reduced:.1}");
       println!("{:12} {text}, fill on black {on_black:.1}, on white {on_white:.1}", color.name());
       assert!(full >= 4.5 && reduced >= 4.5, "{color:?}");
+    }
+  }
+
+  #[test]
+  fn icons_show_on_every_wallpaper() {
+    for color in settings::Color::ALL {
+      let shown = indexed().find(|(index, _)| *index == closest(wallpaper(color))).unwrap().1;
+      let contrasts = [wallpaper(color), shown].map(|background| contrast(ink(wallpaper(color)), background));
+      println!("{:12} {contrasts:.1?}", color.name());
+      assert!(contrasts.iter().all(|contrast| *contrast >= 4.5), "{color:?}");
     }
   }
 

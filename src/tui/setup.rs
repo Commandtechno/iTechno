@@ -8,7 +8,7 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Paragraph, Wrap};
 
-use super::theme::WHITE;
+use super::theme::{ink, wallpaper};
 use super::{App, Message};
 use crate::music::{self, Permission};
 use crate::settings::Color;
@@ -353,33 +353,27 @@ impl App {
 
   /// An iPod nano in the chosen color. Characters are about twice as high as wide, so this is as slim as the real one.
   fn nano(&self) -> Text<'static> {
-    const SCREEN: [u8; 3] = [0x20, 0x22, 0x24];
     let accent = self.theme.accent(self.color());
     // only the slate one is black around the screen
     let (bezel, button) = match self.color() {
       Color::Slate => ([0x12, 0x12, 0x14], [0x3a, 0x3a, 0x3e]),
       _ => ([0xf2, 0xf2, 0xf4], [0xc8, 0xc8, 0xcc]),
     };
-    let [bezel, button, screen, white] = [bezel, button, SCREEN, WHITE].map(|rgb| self.theme.color(rgb));
+    let screen = wallpaper(self.color());
+    let [bezel, button, screen, icon] = [bezel, button, screen, ink(screen)].map(|rgb| self.theme.color(rgb));
     let edge = || Span::styled("█", Style::new().fg(accent));
     let front = |text: &'static str| Span::styled(text, Style::new().fg(screen).bg(bezel));
     let row = |inside: Vec<Span<'static>>| Line::from_iter([vec![edge()], inside, vec![edge()]].concat());
     let blank = || row(vec![front(" "), Span::styled("        ", Style::new().bg(screen)), front(" ")]);
-    let icons = |left, right| {
-      let icon = |color| Span::styled("●", Style::new().fg(color).bg(screen));
-      let space = || Span::styled("  ", Style::new().bg(screen));
-      row(vec![front(" "), space(), icon(left), space(), icon(right), space(), front(" ")])
-    };
+    let icons = || row(vec![front(" "), Span::styled("  ●  ●  ", Style::new().fg(icon).bg(screen)), front(" ")]);
     let button = |text: &'static str| row(vec![Span::styled(text, Style::new().fg(button).bg(bezel))]);
-    // slate would not show on the screen
-    let lit = if self.color() == Color::Slate { white } else { accent };
     Text::from(vec![
       Line::styled("▗▄▄▄▄▄▄▄▄▄▄▖", Style::new().fg(accent)),
       row(vec![front(" ▄▄▄▄▄▄▄▄ ")]),
       blank(),
-      icons(lit, white),
+      icons(),
       blank(),
-      icons(white, white),
+      icons(),
       blank(),
       row(vec![front(" ▀▀▀▀▀▀▀▀ ")]),
       button("    ▄▄    "),
