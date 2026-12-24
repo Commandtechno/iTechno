@@ -9,9 +9,10 @@ itechno                                # the interface: setup the first time, th
 ```
 
 The setup goes through the Spotify login, the permission to use Music, a first playlist, the optional hourly sync and
-the iPod, and lets you pick one of the colors of the 2012 iPod nano. Skip what you like, and press `g` to open it again.
-After that: `a` or pasting a link adds a playlist, `x` removes one, `s` syncs, `h` turns the hourly sync on or off, `c`
-changes the color and `q` quits, which also ends a sync that runs in the interface.
+the iPod, and lets you pick one of the colors of the 2012 iPod nano. Skip what you like. After that: `a` or pasting a
+link adds a playlist, `x` removes one, `s` syncs and `q` quits, which also ends a sync that runs in the interface. `g`
+opens the setup again, to change the color or turn the hourly sync on or off. Its steps are numbered, and `1` to `6` go
+straight to one.
 
 The same without the interface, for scripts and the hourly sync itself:
 
