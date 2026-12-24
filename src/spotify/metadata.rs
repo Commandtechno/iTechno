@@ -1,10 +1,10 @@
 use std::collections::HashSet;
 
-use futures_util::{StreamExt, TryStreamExt, stream};
 use librespot_core::{FileId, Session, SpotifyUri};
 use librespot_metadata::image::Images;
 use librespot_metadata::{Album, Artist, Metadata, Playlist};
 
+use super::batch::batch;
 use super::collection;
 use super::recordings::Release;
 use crate::Res;
@@ -89,11 +89,7 @@ async fn liked_songs(session: &Session) -> Res<Contents> {
 async fn artist(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
   let artist = Artist::get(session, uri).await?;
   let releases: Vec<SpotifyUri> = artist.albums_current().chain(artist.singles_current()).cloned().collect();
-  let get = |uri: SpotifyUri| {
-    let session = session.clone();
-    async move { Album::get(&session, &uri).await }
-  };
-  let albums: Vec<Album> = stream::iter(releases).map(get).buffered(8).try_collect().await?;
+  let albums: Vec<Album> = batch(session, &releases).await?.into_iter().flatten().collect();
   let mut seen = HashSet::new();
   let tracks: Vec<_> = albums.iter().flat_map(Album::tracks).filter(|track| seen.insert(*track)).cloned().collect();
   let portraits = if artist.portraits.is_empty() { &artist.portrait_group } else { &artist.portraits };

@@ -147,6 +147,7 @@ fn print(event: Event) {
     Event::NoLyrics { uri, error } => eprintln!("  {uri}: no lyrics: {error}"),
     Event::TrackFailed { uri, error } => eprintln!("  {uri}: {error}"),
     Event::Failed { link, error } => eprintln!("{link}: {error}"),
+    Event::Postponed { link } => println!("{link}: Spotify was asked too much, so this waits for the next sync"),
     Event::Synced { .. } | Event::Artwork { .. } => (),
   }
 }

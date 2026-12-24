@@ -1218,6 +1218,7 @@ dependencies = [
  "librespot-core",
  "librespot-discovery",
  "librespot-metadata",
+ "librespot-protocol",
  "mp4ameta",
  "protobuf",
  "ratatui",

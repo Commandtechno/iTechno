@@ -48,6 +48,7 @@ enum Stage {
   Syncing,
   Synced,
   Failed(String),
+  Postponed,
 }
 
 impl Progress {
@@ -57,7 +58,11 @@ impl Progress {
   }
 
   pub fn update(&mut self, event: Event) {
-    if let Event::Started { link, .. } | Event::Synced { link } | Event::Failed { link, .. } = &event {
+    if let Event::Started { link, .. }
+    | Event::Synced { link }
+    | Event::Failed { link, .. }
+    | Event::Postponed { link } = &event
+    {
       self.current = Some(link.clone());
       self.track = None;
       self.artwork = None;
@@ -77,7 +82,13 @@ impl Progress {
       Event::TrackFailed { .. } => state.failed += 1,
       Event::Synced { .. } => state.stage = Stage::Synced,
       Event::Failed { error, .. } => state.stage = Stage::Failed(error),
+      Event::Postponed { .. } => state.stage = Stage::Postponed,
     }
+  }
+
+  /// Whether something waits for the next sync.
+  pub fn postponed(&self) -> bool {
+    self.states.values().any(|state| matches!(state.stage, Stage::Postponed))
   }
 
   pub fn end(&mut self) {
@@ -214,6 +225,7 @@ impl App {
       None => Line::raw(""),
       Some(State { stage: Stage::Waiting, .. }) => Line::styled("waiting", faint),
       Some(State { stage: Stage::Failed(_), .. }) => Line::raw("not synced !"),
+      Some(State { stage: Stage::Postponed, .. }) => Line::styled("next sync", faint),
       Some(State { stage: Stage::Syncing, missing, started, .. }) => {
         const BAR: usize = 16;
         // a track that failed is tried again if it is on a playlist twice
@@ -284,6 +296,9 @@ impl App {
       let state = selected.and_then(|source| self.progress.states.get(&source.link));
       match state {
         Some(State { stage: Stage::Failed(error), .. }) => vec![Line::raw(error.as_str())],
+        Some(State { stage: Stage::Postponed, .. }) => {
+          vec![Line::raw("Spotify was asked too much, so this waits for the next sync.").dim()]
+        }
         _ if self.progress.without_lyrics > 0 => {
           vec![
             Line::raw(format!("The lyrics of {} tracks could not be looked up.", self.progress.without_lyrics)).dim(),

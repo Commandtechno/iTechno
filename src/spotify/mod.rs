@@ -1,5 +1,6 @@
 //! Spotify, through librespot.
 
+mod batch;
 mod collection;
 mod download;
 mod login;
@@ -7,6 +8,7 @@ mod lyrics;
 mod metadata;
 mod recordings;
 
+pub use batch::is_refusal;
 pub use download::{Unavailable, download};
 pub use login::{connect, has_login, log_in};
 pub use lyrics::lyrics;

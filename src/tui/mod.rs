@@ -245,7 +245,11 @@ impl App {
       Message::SyncEnded(result) => {
         self.progress.end();
         self.refresh();
-        self.tell(result, "Music is up to date.");
+        let good = match self.progress.postponed() {
+          true => "Synced, except for what waits for the next sync.",
+          false => "Music is up to date.",
+        };
+        self.tell(result, good);
       }
       Message::LookedUp(result) => {
         self.refresh();
@@ -600,6 +604,10 @@ mod tests {
     assert!(shown.contains("Second – Someone"), "{shown}");
     app.message(Message::Sync(sync::Event::TrackFailed { uri: "spotify:track:x".into(), error: "no".into() }));
     app.message(Message::Sync(sync::Event::Synced { link: one }));
+    app.message(Message::Sync(sync::Event::Postponed { link: two.clone() }));
+    app.message(Message::SyncEnded(Ok(())));
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("next sync") && shown.contains("except for what waits for the next sync"), "{shown}");
     app.message(Message::Sync(sync::Event::Failed { link: two, error: "Spotify does not have it".into() }));
     app.message(Message::SyncEnded(Err("2 failed, the next sync tries again".into())));
     let shown = screen(&app, 80, 24);
