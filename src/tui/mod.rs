@@ -1,6 +1,7 @@
 //! The interface, which opens without arguments. It shows what the core reports, and has the core do everything.
 
 mod home;
+mod pictures;
 mod setup;
 mod theme;
 
@@ -14,11 +15,13 @@ use ratatui::crossterm::event::{
   DisableBracketedPaste, EnableBracketedPaste, Event as Input, EventStream, KeyCode, KeyEvent, KeyModifiers,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{Clear, ClearType};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
+use ratatui_image::protocol::Protocol;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
@@ -28,6 +31,7 @@ use crate::playlists::Playlist;
 use crate::settings::{Color, Settings};
 use crate::{Res, ipod, job, music, playlists, settings, spotify, sync};
 use home::Progress;
+use pictures::{Picture, Pictures};
 use setup::Step;
 use theme::Theme;
 
@@ -35,12 +39,17 @@ pub async fn start(paths: Paths) -> Res<()> {
   let (sender, receiver) = unbounded_channel();
   let mut app = App::new(paths, Theme::detect(), sender);
   let mut terminal = open()?;
+  app.pictures = Pictures::detect(&app.theme);
+  // some terminals print the questions that they do not know
+  execute!(stdout(), Clear(ClearType::All))?;
+  app.refresh();
   let result = app.run(&mut terminal, receiver).await;
   close();
   result
 }
 
 fn open() -> Res<DefaultTerminal> {
+  let terminal = ratatui::try_init().inspect_err(|_| close())?;
   // work in the background can panic too, and the interface would go on drawing over the message
   let report = std::panic::take_hook();
   std::panic::set_hook(Box::new(move |panic| {
@@ -48,12 +57,12 @@ fn open() -> Res<DefaultTerminal> {
     report(panic);
     std::process::exit(101);
   }));
-  let terminal = ratatui::try_init().inspect_err(|_| close())?;
   execute!(stdout(), EnableBracketedPaste)?;
   Ok(terminal)
 }
 
 fn close() {
+  pictures::forget();
   let _ = execute!(stdout(), DisableBracketedPaste, Show);
   ratatui::restore();
 }
@@ -62,7 +71,8 @@ fn close() {
 enum Message {
   Sync(sync::Event),
   SyncEnded(Result<(), String>),
-  NamesLookedUp(Result<(), String>),
+  LookedUp(Result<(), String>),
+  PictureLoaded(Result<(Picture, Option<Protocol>), String>),
   LoginEnded(Result<(), String>),
   JobInstalled(Result<(), String>),
   MusicAnswered(Result<Permission, String>),
@@ -83,7 +93,10 @@ struct App {
   /// The outcome of the last thing that was done, and whether it is bad news.
   notice: Option<(String, bool)>,
   progress: Progress,
-  /// Looks up the names of added playlists.
+  pictures: Pictures,
+  /// Whether any playlist has a cover.
+  covers: bool,
+  /// Looks up names and covers.
   lookup: Option<JoinHandle<()>>,
   logged_in: bool,
   login: Option<JoinHandle<()>>,
@@ -113,6 +126,8 @@ impl App {
       removing: false,
       notice: None,
       progress: Progress::default(),
+      pictures: Pictures::none(),
+      covers: false,
       lookup: None,
       logged_in: spotify::has_login(&paths.data).unwrap_or(false),
       login: None,
@@ -138,7 +153,10 @@ impl App {
     let mut inputs = EventStream::new();
     let mut frames = tokio::time::interval(Duration::from_millis(100));
     let mut seconds = tokio::time::interval(Duration::from_secs(1));
+    // whatever was added elsewhere, which can wait if it does not work now
+    self.look_up(|_| Message::LookedUp(Ok(())));
     while !self.quit {
+      self.load_picture();
       terminal.draw(|frame| self.draw(frame))?;
       tokio::select! {
         input = inputs.next() => match input {
@@ -164,6 +182,8 @@ impl App {
       Err(e) => self.fail(e.to_string()),
     }
     self.selected = self.selected.min(self.playlists.len().saturating_sub(1));
+    let has_cover = |playlist: &Playlist| playlists::cover(&self.paths.data, &playlist.uri).is_some();
+    self.covers = self.playlists.iter().any(has_cover);
     self.job = job::installed(&self.paths);
     match self.setup {
       Some(Step::Ipod) => self.ipod = ipod::connected(),
@@ -219,8 +239,14 @@ impl App {
         self.refresh();
         self.tell(result, "Music is up to date.");
       }
-      Message::NamesLookedUp(Ok(())) => self.refresh(),
-      Message::NamesLookedUp(Err(e)) => self.fail(format!("Could not look the playlist up on Spotify: {e}")),
+      Message::LookedUp(result) => {
+        self.refresh();
+        if let Err(e) = result {
+          self.fail(format!("Could not look the playlist up on Spotify: {e}"));
+        }
+      }
+      Message::PictureLoaded(Ok((picture, protocol))) => self.pictures.loaded(picture, protocol),
+      Message::PictureLoaded(Err(e)) => self.fail(e),
       Message::LoginEnded(result) => {
         self.login = None;
         self.logged_in = result.is_ok();
@@ -287,18 +313,25 @@ impl App {
       return;
     }
     self.selected = self.playlists.len() - 1;
-    // a sync notes the names itself
-    if self.logged_in && !self.progress.running {
-      let (data, last) = (self.paths.data.clone(), self.end_lookup());
-      let look_up = async move {
-        last.await;
-        sync::look_up_names(&data).await
-      };
-      self.lookup = Some(self.spawn(look_up, Message::NamesLookedUp));
-    }
+    self.look_up(Message::LookedUp);
   }
 
-  /// Stops looking up names, which holds off every sync. The next lookup or sync does what is left.
+  /// Looks up names and covers if some are missing.
+  fn look_up(&mut self, message: fn(Result<(), String>) -> Message) {
+    let is_new = |playlist: &Playlist| sync::is_new(&self.paths.data, playlist);
+    // a sync does this itself
+    if !self.logged_in || self.progress.running || !self.playlists.iter().any(is_new) {
+      return;
+    }
+    let (data, last) = (self.paths.data.clone(), self.end_lookup());
+    let look_up = async move {
+      last.await;
+      sync::look_up(&data).await
+    };
+    self.lookup = Some(self.spawn(look_up, message));
+  }
+
+  /// Stops looking up names and covers, which holds off every sync. The next lookup or sync does what is left.
   fn end_lookup(&mut self) -> impl Future<Output = ()> + use<> {
     let lookup = self.lookup.take();
     async {
@@ -306,6 +339,18 @@ impl App {
         lookup.abort();
         let _ = lookup.await;
       }
+    }
+  }
+
+  /// Loads the picture that belongs on the screen now, if it is another one than before.
+  fn load_picture(&mut self) {
+    let wanted = match self.setup {
+      None => self.cover(),
+      Some(Step::Color) if self.pictures.real() => Some(Picture::Nano(self.color())),
+      Some(_) => None,
+    };
+    if let Some(load) = self.pictures.want(wanted) {
+      self.spawn(async { Ok(tokio::task::spawn_blocking(load).await?) }, Message::PictureLoaded);
     }
   }
 
@@ -508,6 +553,26 @@ mod tests {
     let shown = screen(&app, 80, 24);
     assert!(shown.contains("8 of 9 tracks !") && shown.contains("not synced !"), "{shown}");
     assert!(shown.contains("Spotify does not have it") && shown.contains("! 2 failed"), "{shown}");
+  }
+
+  #[test]
+  fn shows_covers_where_there_is_room() {
+    let mut app = app(&test_folder("shows_covers_where_there_is_room"), true);
+    app.pictures = pictures::tests::blocks();
+    app.input(Input::Paste(LINKS.into()));
+    let blocks = |app: &App, width, height| screen(app, width, height).matches(['▀', '▄']).count();
+    let (data, uri) = (app.paths.data.clone(), app.playlists[1].uri.clone());
+    let file = playlists::cover_file(&data, &uri, &"cover").unwrap();
+    playlists::set_cover(&data, &uri, &file, &pictures::tests::png(0)).unwrap();
+    app.refresh();
+    let (picture, protocol) = app.pictures.want(app.cover()).unwrap()();
+    app.message(Message::PictureLoaded(Ok((picture, protocol))));
+    let sizes = [(80, 24), (72, 24), (60, 24), (80, 12), (1, 1)];
+    assert_eq!(sizes.map(|(width, height)| blocks(&app, width, height)), [18 * 9, 18 * 9, 0, 0, 0]);
+    // the first playlist has none
+    press(&mut app, KeyCode::Up);
+    assert!(app.pictures.want(app.cover()).is_none());
+    assert_eq!(blocks(&app, 80, 24), 0);
   }
 
   #[tokio::test]

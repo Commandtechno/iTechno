@@ -14,6 +14,8 @@ pub enum Event {
   Playlist { uri: String, name: String, tracks: usize, missing: usize },
   /// Downloading it now.
   Track { artist: String, title: String },
+  /// The cover of that track, as a JPEG.
+  Artwork { jpeg: Vec<u8> },
   /// Its lyrics could not be looked up, so it goes without.
   NoLyrics { uri: String, error: String },
   TrackFailed { uri: String, error: String },
@@ -31,16 +33,41 @@ fn lock(data: &Path) -> Res<File> {
   }
 }
 
-/// Looks up the names of added playlists that no sync has seen yet, which also shows whether Spotify has them.
-pub async fn look_up_names(data: &Path) -> Res<()> {
-  // a running sync looks up the names of what it syncs, and the next one does the rest
+/// Whether the name or the cover of an added playlist is still to be looked up.
+pub fn is_new(data: &Path, playlist: &playlists::Playlist) -> bool {
+  playlist.name.is_none() || playlists::cover(data, &playlist.uri).is_none()
+}
+
+/// Looks up the names and covers of new playlists, which also shows whether Spotify has them.
+pub async fn look_up(data: &Path) -> Res<()> {
+  // a running sync looks up what it syncs, and the next one does the rest
   let Ok(_lock) = lock(data) else { return Ok(()) };
   let session = spotify::connect(data).await?;
-  for playlist in playlists::load(data)?.iter().filter(|playlist| playlist.name.is_none()) {
-    let name = spotify::playlist(&session, &playlist.uri).await?.name;
-    playlists::set_name(data, &playlist.uri, &name)?;
+  let mut result = Ok(());
+  for new in playlists::load(data)?.iter().filter(|playlist| is_new(data, playlist)) {
+    match spotify::playlist(&session, &new.uri).await {
+      Ok(playlist) => {
+        playlists::set_name(data, &new.uri, &playlist.name)?;
+        update_cover(&session, &new.uri, playlist.cover, data);
+      }
+      // the others may still work
+      Err(e) => result = Err(e),
+    }
   }
-  Ok(())
+  result
+}
+
+/// Fetches the cover of a playlist if it is on the list and has a new one. That is only for show, so nothing waits for
+/// it or fails without it.
+fn update_cover(session: &Session, uri: &SpotifyUri, cover: spotify::PlaylistCover, data: &Path) {
+  let (session, uri, data) = (session.clone(), uri.clone(), data.to_owned());
+  tokio::spawn(async move {
+    let file = playlists::cover_file(&data, &uri, &cover)?;
+    if !file.exists() && playlists::load(&data)?.iter().any(|playlist| playlist.uri == uri) {
+      playlists::set_cover(&data, &uri, &file, &spotify::playlist_cover(&session, &cover).await?)?;
+    }
+    Res::Ok(())
+  });
 }
 
 pub async fn sync(playlists: &[SpotifyUri], data: &Path, report: &(impl Fn(Event) + Sync)) -> Res<()> {
@@ -88,6 +115,7 @@ async fn sync_playlist(
   });
   // only for show, so no reason to fail
   let _ = playlists::set_name(data, uri, &playlist.name);
+  update_cover(session, uri, playlist.cover, data);
   let mut wanted = Vec::new();
   for track in &playlist.tracks {
     let track_uri = track.to_uri()?;
@@ -135,7 +163,9 @@ async fn download(
 ) -> Res<(PathBuf, PathBuf)> {
   let base = folder.join(uri.to_id()?);
   let [ogg, m4a, jpg] = ["ogg", "m4a", "jpg"].map(|extension| base.with_extension(extension));
-  fs::write(&jpg, spotify::cover(session, track).await?)?;
+  let cover = spotify::cover(session, track).await?;
+  fs::write(&jpg, &cover)?;
+  report(Event::Artwork { jpeg: cover });
   fs::write(&ogg, spotify::download(session, uri).await?)?;
   let lyrics = spotify::lyrics(session, uri).await.unwrap_or_else(|e| {
     report(Event::NoLyrics { uri: track.uri.clone(), error: e.to_string() });

@@ -12,7 +12,8 @@ The setup goes through the Spotify login, the permission to use Music, a first p
 the iPod, and lets you pick one of the colors of the 2012 iPod nano. Skip what you like. After that: `a` or pasting a
 link adds a playlist, `x` removes one, `s` syncs and `q` quits, which also ends a sync that runs in the interface. `g`
 opens the setup again, to change the color or turn the hourly sync on or off. Its steps are numbered, and `1` to `6` go
-straight to one.
+straight to one. Next to the list is the cover of the selected playlist, or of the track being downloaded: a picture in
+terminals that can show one, like Ghostty, kitty and iTerm2, and colored blocks in most others.
 
 The same without the interface, for scripts and the hourly sync itself:
 
@@ -37,7 +38,7 @@ itechno uninstall                      # stop that; the playlists stay added
   record what is synced. Editing them makes itechno sync the item again. The playlists to sync are lines in a text file,
   `playlists.txt`, which can be edited too.
 - **Speed**: Spotify allows about 25 tracks at once, then about 120 an hour. An interrupted sync picks up where it was.
-- **Log**: `~/Library/Logs/iTechno.log`. The login, the list and the interface's settings are in
+- **Log**: `~/Library/Logs/iTechno.log`. The login, the list, the covers and the interface's settings are in
   `~/Library/Application Support/iTechno`.
 
 ## iPod

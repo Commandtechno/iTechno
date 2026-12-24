@@ -114,6 +114,6 @@ fn print(event: Event) {
     Event::NoLyrics { uri, error } => eprintln!("  {uri}: no lyrics: {error}"),
     Event::TrackFailed { uri, error } => eprintln!("  {uri}: {error}"),
     Event::PlaylistFailed { uri, error } => eprintln!("{uri}: {error}"),
-    Event::PlaylistSynced { .. } => (),
+    Event::PlaylistSynced { .. } | Event::Artwork { .. } => (),
   }
 }

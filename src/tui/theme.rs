@@ -11,7 +11,7 @@ const BLACK: Rgb = [0; 3];
 const WHITE: Rgb = [255; 3];
 
 /// The front of the frame in the pictures of each iPod nano that macOS has for Finder.
-fn accent(color: settings::Color) -> Rgb {
+pub fn accent(color: settings::Color) -> Rgb {
   use settings::Color::*;
   let rgb: u32 = match color {
     Slate => 0x494b51,
@@ -28,7 +28,7 @@ fn accent(color: settings::Color) -> Rgb {
 }
 
 pub struct Theme {
-  true_color: bool,
+  pub true_color: bool,
 }
 
 impl Theme {
