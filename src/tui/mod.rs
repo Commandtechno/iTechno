@@ -80,7 +80,8 @@ enum Message {
   LookedUp(Result<(), String>),
   Sized(Link, Result<(String, usize), String>),
   LibraryLoaded(Result<(spotify::Session, Library), String>),
-  LibraryCover(Link, Option<Vec<u8>>),
+  /// What a closer look found, and whether that was to have the cover.
+  LibraryDetails(Link, Option<spotify::Details>, bool),
   PictureLoaded(Result<(Picture, Option<Protocol>), String>),
   LoginEnded(Result<(), String>),
   JobInstalled(Result<(), String>),
@@ -275,7 +276,7 @@ impl App {
       }
       Message::Sized(link, size) => self.sized(link, size),
       Message::LibraryLoaded(result) => self.library_loaded(result),
-      Message::LibraryCover(link, cover) => self.library_cover_loaded(link, cover),
+      Message::LibraryDetails(link, details, with_cover) => self.looked_closer(link, details, with_cover),
       Message::PictureLoaded(Ok((picture, protocol))) => self.pictures.loaded(picture, protocol),
       Message::PictureLoaded(Err(e)) => self.fail(e),
       Message::LoginEnded(result) => {
@@ -389,7 +390,10 @@ impl App {
   /// Loads the picture that belongs on the screen now, if it is another one than before.
   fn load_picture(&mut self) {
     let wanted = match self.setup {
-      None | Some(Step::Library) if self.input.is_some() => self.library_cover(),
+      None | Some(Step::Library) if self.input.is_some() => {
+        self.look_closer();
+        self.library_cover()
+      }
       None => self.cover(),
       Some(Step::Color) if self.pictures.real() => Some(Picture::Nano(self.color())),
       Some(_) => None,
@@ -636,8 +640,10 @@ mod tests {
   fn picks_from_the_library() {
     let mut app = library_app("picks_from_the_library");
     let shown = screen(&app, 80, 24);
-    assert!(shown.contains("› The Paper Lanterns  artist") && shown.contains("Recents"), "{shown}");
-    press(&mut app, KeyCode::Down);
+    assert!(shown.contains("› sunday kitchen  Robin") && shown.contains("Recents"), "{shown}");
+    assert!(shown.contains("Playlist by Robin") && !shown.contains("12 tracks"), "{shown}");
+    let link = Link::parse("spotify:playlist:37i9dQZF1DXcBWIGoYBM51").unwrap();
+    app.looked_closer(link, Some(spotify::Details { tracks: Some(12), cover: None }), false);
     press(&mut app, KeyCode::Enter);
     assert_eq!(app.sources[0].name.as_deref(), Some("sunday kitchen"));
     let shown = screen(&app, 80, 24);

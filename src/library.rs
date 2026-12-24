@@ -10,15 +10,18 @@ use crate::{Res, spotify};
 pub struct Entry {
   pub link: Link,
   pub name: String,
-  /// Who made it. Artists and Liked Songs have nobody here.
+  /// Who made it. Artists and Liked Songs have nobody here, nor do playlists of accounts whose name is not known.
   pub by: Option<String>,
   /// The folder that a playlist is in, with those around it.
   pub folder: Option<String>,
+  /// How many would be synced. Of playlists, that takes a closer look.
   pub tracks: Option<usize>,
   /// When it was added to the library, like the other times in seconds since 1970, or 0 if Spotify does not say.
   pub added: i64,
   pub played: Option<i64>,
   pub pinned: Option<i64>,
+  /// Its place among all of them as Spotify keeps them, which for playlists is that on the playlist list.
+  pub place: usize,
   /// What its cover is made from, if that is known without looking further into it.
   pub cover: Option<spotify::Cover>,
 }
@@ -63,14 +66,23 @@ impl Order {
   }
 
   fn compare(self, a: &Entry, b: &Entry) -> Ordering {
-    let name = |entry: &Entry| entry.name.to_lowercase();
-    let creator = |entry: &Entry| entry.by.as_ref().unwrap_or(&entry.name).to_lowercase();
+    let name = |entry: &Entry| {
+      let name = entry.name.to_lowercase();
+      ["the ", "a "].iter().find_map(|article| name.strip_prefix(article)).map(str::to_owned).unwrap_or(name)
+    };
+    // Liked Songs are last, after those whose creator is not known
+    let creator = |entry: &Entry| match (entry.link.kind, &entry.by) {
+      (Kind::LikedSongs, _) => (2, String::new()),
+      (Kind::Artist, _) => (0, entry.name.to_lowercase()),
+      (_, Some(by)) => (0, by.to_lowercase()),
+      (_, None) => (1, String::new()),
+    };
     let recent = |entry: &Entry| entry.played.unwrap_or(0).max(entry.added);
     match self {
       Order::Recents => recent(b).cmp(&recent(a)),
       Order::Added => b.added.cmp(&a.added),
       Order::Alphabetical => Ordering::Equal,
-      Order::Creator => creator(a).cmp(&creator(b)),
+      Order::Creator => creator(a).cmp(&creator(b)).then(a.place.cmp(&b.place)),
     }
     .then_with(|| name(a).cmp(&name(b)))
   }
@@ -97,10 +109,11 @@ impl Library {
     self.order(next)
   }
 
-  /// Sorts the entries, with the pinned ones first in every order, the last one pinned at the top.
+  /// Sorts the entries, with the pinned ones first in every order, and the first one pinned at the top.
   pub fn sort(&mut self, wanted: Order) {
     let order = self.order(wanted);
-    self.entries.sort_by(|a, b| b.pinned.cmp(&a.pinned).then_with(|| order.compare(a, b)));
+    let pin = |entry: &Entry| (entry.pinned.is_none(), entry.pinned);
+    self.entries.sort_by(|a, b| pin(a).cmp(&pin(b)).then_with(|| order.compare(a, b)));
   }
 
   /// Those of a kind, or of all, that match what was typed. Liked Songs count as a playlist.
@@ -121,7 +134,7 @@ pub async fn load(data: &Path, session: Option<spotify::Session>) -> Res<(spotif
       Some(session) => session,
       None => spotify::connect(data).await?,
     };
-    let library = spotify::library(&session).await?;
+    let library = spotify::library(&session, data).await?;
     Ok((session, library))
   };
   tokio::time::timeout(Duration::from_secs(60), load).await.unwrap_or_else(|_| Err("Spotify does not answer".into()))
@@ -154,10 +167,11 @@ pub mod tests {
       name: name.into(),
       by: Some(by.to_owned()).filter(|by| !by.is_empty()),
       folder: (name == "Rainy Window").then(|| "Weather".into()),
-      tracks: Some(12),
+      tracks: (kind == "album").then_some(12),
       added,
       played,
       pinned,
+      place: at,
       cover: None,
     };
     Library { entries: SAMPLES.into_iter().enumerate().map(entry).collect(), has_recents: true, missing: Vec::new() }
@@ -170,7 +184,7 @@ pub mod tests {
   #[test]
   fn sorts_as_spotify_does() {
     let mut library = sample();
-    // the pinned ones come first in all of them
+    // the pinned ones come first in all of them, the oldest at the top
     for (order, wanted) in [
       (
         Order::Recents,
@@ -183,14 +197,31 @@ pub mod tests {
       ),
       (
         Order::Creator,
-        ["Rainy Window", "Liked Songs", "Another Harbor", "Mara Quill", "Late Night Drive", "Slow Tide"],
+        ["Rainy Window", "Another Harbor", "Mara Quill", "Late Night Drive", "Slow Tide", "Liked Songs"],
       ),
     ] {
       library.sort(order);
       let sorted = names(&library, None, "");
-      assert_eq!(sorted[..2], ["The Paper Lanterns", "sunday kitchen"], "{order:?}");
+      assert_eq!(sorted[..2], ["sunday kitchen", "The Paper Lanterns"], "{order:?}");
       assert_eq!(sorted[2..], wanted, "{order:?}");
     }
+  }
+
+  #[test]
+  fn sorts_names_without_articles_and_creators_by_place() {
+    let mut library = sample();
+    library.entries.truncate(3);
+    for (entry, name) in library.entries.iter_mut().zip(["The Zoo", "a garden", "Another Day"]) {
+      (entry.name, entry.by, entry.pinned) = (name.into(), Some("Robin".into()), None);
+    }
+    library.sort(Order::Alphabetical);
+    assert_eq!(names(&library, None, ""), ["Another Day", "a garden", "The Zoo"]);
+    library.sort(Order::Creator);
+    assert_eq!(names(&library, None, ""), ["The Zoo", "a garden", "Another Day"]);
+    // nobody known comes after everybody else
+    library.entries[0].by = None;
+    library.sort(Order::Creator);
+    assert_eq!(names(&library, None, ""), ["a garden", "Another Day", "The Zoo"]);
   }
 
   #[test]

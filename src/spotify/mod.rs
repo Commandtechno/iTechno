@@ -2,6 +2,7 @@
 
 mod batch;
 mod collection;
+mod creators;
 mod download;
 mod library;
 mod login;
@@ -11,7 +12,7 @@ mod recordings;
 
 pub use batch::is_refusal;
 pub use download::{Unavailable, download};
-pub use library::{entry_cover, library};
+pub use library::{Details, details, library};
 pub use librespot_core::Session;
 pub use login::{connect, has_login, log_in};
 pub use lyrics::lyrics;

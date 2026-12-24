@@ -18,8 +18,9 @@ interface. `g` opens the setup again, to change the color or turn the hourly syn
 The library has your playlists, also those in folders, Liked Songs, saved albums and followed artists. Type to narrow it
 down, and pick with the arrow keys: `enter` adds something, or removes it if it has a `✓`. `←` and `→` go through the
 kinds, and `ctrl o` through the orders that Spotify has: Recents, Recently added, Alphabetical and Creator. What you
-pinned is always at the top. If Spotify does not say what you played last, there are no Recents. A pasted link works
-too, there and on the main screen, also for what is not in your library.
+pinned is always at the top. If Spotify does not say what you played last, there are no Recents. A playlist says how
+many tracks would be synced once you select it, without the podcasts and local files on it. A pasted link works too,
+there and on the main screen, also for what is not in your library.
 
 Next to the list is the cover of what is selected, or of the track being downloaded: a picture in terminals that can
 show one, like Ghostty, kitty and iTerm2, and colored blocks in most others.

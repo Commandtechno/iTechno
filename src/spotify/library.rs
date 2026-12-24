@@ -1,31 +1,29 @@
 //! The user's library, put together from the places where Spotify keeps its parts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
-use futures_util::{StreamExt, TryStreamExt, stream};
 use http::Method;
 use librespot_core::{Session, SpotifyUri};
 use librespot_metadata::{Album, Artist, Metadata};
-use librespot_protocol::extended_metadata::{
-  BatchedEntityRequest, BatchedExtensionResponse, EntityRequest, ExtensionQuery,
-};
-use librespot_protocol::extension_kind::ExtensionKind;
 use librespot_protocol::playlist4_external::SelectedListContent;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use protobuf::Message;
 use serde_json::Value;
 
+use super::batch::batch;
 use super::collection::{self, Saved};
+use super::creators::Creators;
 use super::metadata::{self, Cover};
 use crate::Res;
 use crate::library::{Entry, Library};
 use crate::link::{Kind, Link};
 
-/// Playlists, Liked Songs, albums and artists, in no particular order.
-pub async fn library(session: &Session) -> Res<Library> {
+/// Playlists, Liked Songs, albums and artists, each in the order that Spotify keeps them in.
+pub async fn library(session: &Session, data: &Path) -> Res<Library> {
   let (playlists, saved, artists, pins, played) = tokio::join!(
-    playlists(session),
+    playlists(session, data),
     collection::saved(session, "collection"),
     collection::saved(session, "artist"),
     in_time(collection::saved(session, "ylpin")),
@@ -37,10 +35,7 @@ pub async fn library(session: &Session) -> Res<Library> {
   let artists = lost.keep("artists", artists).unwrap_or_default();
   let (tracks, albums): (Vec<_>, Vec<_>) =
     saved.into_iter().partition(|saved| !saved.uri.starts_with("spotify:album:"));
-  let (albums, artists) = tokio::join!(
-    metadata(session, ExtensionKind::ALBUM_V4, &albums),
-    metadata(session, ExtensionKind::ARTIST_V4, &artists),
-  );
+  let (albums, artists) = tokio::join!(look_up::<Album>(session, &albums), look_up::<Artist>(session, &artists));
   entries.extend(liked_songs(&tracks));
   entries.extend(lost.keep("albums", albums).unwrap_or_default().into_iter().map(from_album));
   entries.extend(lost.keep("artists", artists).unwrap_or_default().into_iter().map(from_artist));
@@ -49,13 +44,14 @@ pub async fn library(session: &Session) -> Res<Library> {
   }
 
   let mut missing = lost.parts;
-  missing.extend((!named).then_some("the names of who made the playlists"));
+  missing.extend((!named).then_some("who made some of the playlists"));
   missing.extend(pins.is_none().then_some("what is pinned"));
   let mut library = Library { entries, has_recents: played.is_some(), missing };
   let link = |saved: Saved| Some((Link::parse(&saved.uri).ok()?, saved.at));
   let pins: HashMap<Link, i64> = pins.into_iter().flatten().filter_map(link).collect();
   let played = played.unwrap_or_default();
-  for entry in &mut library.entries {
+  for (place, entry) in library.entries.iter_mut().enumerate() {
+    entry.place = place;
     entry.pinned = pins.get(&entry.link).copied();
     entry.played = played.get(&entry.link).copied();
   }
@@ -81,13 +77,26 @@ impl Lost {
   }
 }
 
-/// The cover of something in the library, as a JPEG.
-pub async fn entry_cover(session: &Session, link: &Link, known: Option<Cover>) -> Res<Vec<u8>> {
-  let cover = match known {
-    Some(cover) => cover,
-    None => metadata::contents(session, link).await?.cover,
+/// What a closer look at something in the library finds, as far as Spotify says.
+pub struct Details {
+  /// How many tracks of a playlist would be synced.
+  pub tracks: Option<usize>,
+  /// As a JPEG.
+  pub cover: Option<Vec<u8>>,
+}
+
+pub async fn details(session: &Session, link: &Link, known: Option<Cover>, with_cover: bool) -> Details {
+  let is_playlist = link.kind == Kind::Playlist;
+  let contents = match is_playlist || with_cover && known.is_none() {
+    true => metadata::contents(session, link).await.ok(),
+    false => None,
   };
-  metadata::cover(session, &cover).await
+  let tracks = contents.as_ref().filter(|_| is_playlist).map(|contents| contents.tracks.len());
+  let cover = match known.or(contents.map(|contents| contents.cover)).filter(|_| with_cover) {
+    Some(cover) => metadata::cover(session, &cover).await.ok(),
+    None => None,
+  };
+  Details { tracks, cover }
 }
 
 /// What the library can do without: nothing if it fails, or takes so long that it would hold up the rest.
@@ -95,8 +104,8 @@ async fn in_time<T>(work: impl Future<Output = Res<T>>) -> Option<T> {
   tokio::time::timeout(Duration::from_secs(8), work).await.ok()?.ok()
 }
 
-/// When each thing was last played, which Spotify's apps ask for in this way too. That Recents goes by this is a guess,
-/// and so is the form of the reply: if it is another one, this fails, and there are no Recents.
+/// When each thing was last played, which Spotify's apps ask for in this way too. If the reply is ever of another form,
+/// this fails, and there are no Recents.
 async fn last_played(session: &Session) -> Res<HashMap<Link, i64>> {
   let user = utf8_percent_encode(&session.username(), NON_ALPHANUMERIC).to_string();
   let path = format!("/recently-played/v3/user/{user}/recently-played?format=json&offset=0&limit=500&filter=default");
@@ -123,8 +132,8 @@ fn read_played(reply: &[u8]) -> Option<HashMap<Link, i64>> {
   Some(all).filter(|all| !all.is_empty())
 }
 
-/// The playlists, and whether the names of those who made them could be looked up.
-async fn playlists(session: &Session) -> Res<(Vec<Entry>, bool)> {
+/// The playlists, and whether the names of all who made them are known.
+async fn playlists(session: &Session, data: &Path) -> Res<(Vec<Entry>, bool)> {
   let user = utf8_percent_encode(&session.username(), NON_ALPHANUMERIC).to_string();
   let (mut entries, mut folders, mut from) = (Vec::new(), Vec::new(), 0);
   loop {
@@ -141,17 +150,13 @@ async fn playlists(session: &Session) -> Res<(Vec<Entry>, bool)> {
       break;
     }
   }
-  // so far, the creators are account names, which often are only numbers and letters
-  let users: HashSet<String> = entries.iter().filter_map(|entry| entry.by.clone()).collect();
-  let name = |user: String| async move {
-    let name = in_time(user_name(session, &user)).await;
-    (user, name)
-  };
-  let names: HashMap<String, Option<String>> = stream::iter(users).map(name).buffer_unordered(8).collect().await;
+  // so far, the creators are accounts, which often are only numbers and letters
+  let mut creators = Creators::load(data);
+  let accounts = entries.iter().filter_map(|entry| entry.by.clone()).collect();
+  let named = creators.look_up(session, accounts, data).await;
   for entry in &mut entries {
-    entry.by = entry.by.take().map(|user| names.get(&user).cloned().flatten().unwrap_or(user));
+    entry.by = entry.by.take().and_then(|account| creators.name(&account).map(str::to_owned));
   }
-  let named = names.is_empty() || names.values().any(Option::is_some);
   Ok((entries, named))
 }
 
@@ -177,21 +182,15 @@ fn read_playlists(page: &SelectedListContent, folders: &mut Vec<String>, entries
       name: meta.attributes.name().into(),
       by: Some(meta.owner_username().to_owned()).filter(|user| !user.is_empty()),
       folder: Some(folder.join(" / ")).filter(|folder| !folder.is_empty()),
-      tracks: meta.length.map(|tracks| tracks.max(0) as usize),
+      // Spotify has a number here, but it can be old, and counts podcast episodes and local files
+      tracks: None,
       added: item.attributes.timestamp() / 1000,
       played: None,
       pinned: None,
+      place: 0,
       cover: metadata::playlist_picture(size, meta.attributes.picture()),
     });
   }
-}
-
-/// What someone calls themselves.
-async fn user_name(session: &Session, user: &str) -> Res<String> {
-  let user = utf8_percent_encode(user, NON_ALPHANUMERIC).to_string();
-  let profile: Value = serde_json::from_slice(&session.spclient().get_user_profile(&user, None, None).await?)?;
-  let name = profile["name"].as_str().map(str::trim).filter(|name| !name.is_empty());
-  Ok(name.ok_or("no name")?.to_owned())
 }
 
 /// Spotify has no time for Liked Songs as a whole, so this takes that of the last one liked.
@@ -206,6 +205,7 @@ fn liked_songs(saved: &[Saved]) -> Option<Entry> {
     added: songs.iter().map(|saved| saved.at).max()?,
     played: None,
     pinned: None,
+    place: 0,
     cover: Some(metadata::liked_songs_cover()),
   })
 }
@@ -221,6 +221,7 @@ fn from_album((link, added, album): (Link, i64, Album)) -> Entry {
     added,
     played: None,
     pinned: None,
+    place: 0,
   }
 }
 
@@ -235,49 +236,24 @@ fn from_artist((link, added, artist): (Link, i64, Artist)) -> Entry {
     added,
     played: None,
     pinned: None,
+    place: 0,
   }
 }
 
-/// Looks up what was saved, many at a time: one by one, a large library would run into Spotify's limits.
-async fn metadata<M: Metadata>(session: &Session, kind: ExtensionKind, saved: &[Saved]) -> Res<Vec<(Link, i64, M)>> {
-  let ask = |saved: &[Saved]| {
-    let request = BatchedEntityRequest { entity_request: requests(kind, saved), ..Default::default() };
-    async move { session.spclient().get_extended_metadata(request).await }
-  };
-  let asking: Vec<_> = saved.chunks(50).map(ask).collect();
-  let replies: Vec<BatchedExtensionResponse> = stream::iter(asking).buffered(4).try_collect().await?;
-  let times: HashMap<&str, i64> = saved.iter().map(|saved| (saved.uri.as_str(), saved.at)).collect();
-  let all: Vec<_> = replies.iter().flat_map(|reply| read_metadata(reply, &times)).collect();
-  // Spotify can lose some of them, but hardly all
-  if all.is_empty() && !saved.is_empty() {
-    return Err("Spotify did not say what is in it".into());
-  }
-  Ok(all)
-}
-
-fn requests(kind: ExtensionKind, saved: &[Saved]) -> Vec<EntityRequest> {
-  let query = ExtensionQuery { extension_kind: kind.into(), ..Default::default() };
-  let request =
-    |saved: &Saved| EntityRequest { entity_uri: saved.uri.clone(), query: vec![query.clone()], ..Default::default() };
-  saved.iter().map(request).collect()
-}
-
-fn read_metadata<M: Metadata>(reply: &BatchedExtensionResponse, times: &HashMap<&str, i64>) -> Vec<(Link, i64, M)> {
-  let all = reply.extended_metadata.iter().flat_map(|all| &all.extension_data);
-  let read = |data: &librespot_protocol::entity_extension_data::EntityExtensionData| {
-    let message = M::Message::parse_from_bytes(&data.extension_data.as_ref()?.value).ok()?;
-    let metadata = M::parse(&message, &SpotifyUri::from_uri(&data.entity_uri).ok()?).ok()?;
-    Some((Link::parse(&data.entity_uri).ok()?, times.get(data.entity_uri.as_str()).copied()?, metadata))
-  };
-  all.filter_map(read).collect()
+/// What was saved, with when that was. What Spotify has nothing on any more is left out.
+async fn look_up<M: Metadata + Clone>(session: &Session, saved: &[Saved]) -> Res<Vec<(Link, i64, M)>> {
+  let known: Vec<(Link, i64, SpotifyUri)> = saved
+    .iter()
+    .filter_map(|saved| Some((Link::parse(&saved.uri).ok()?, saved.at, SpotifyUri::from_uri(&saved.uri).ok()?)))
+    .collect();
+  let uris: Vec<SpotifyUri> = known.iter().map(|(_, _, uri)| uri.clone()).collect();
+  let found = batch(session, &uris).await?;
+  Ok(known.into_iter().zip(found).filter_map(|((link, at, _), found)| Some((link, at, found?))).collect())
 }
 
 #[cfg(test)]
 mod tests {
-  use librespot_protocol::entity_extension_data::EntityExtensionData;
-  use librespot_protocol::extended_metadata::EntityExtensionDataArray;
   use librespot_protocol::playlist4_external::{Item, MetaItem};
-  use protobuf::MessageField;
 
   use super::*;
 
@@ -315,7 +291,7 @@ mod tests {
     read_playlists(&page(&[(&three, "Three")]), &mut folders, &mut entries);
     let read: Vec<_> = entries.iter().map(|entry| (entry.name.as_str(), entry.folder.as_deref())).collect();
     assert_eq!(read, [("One", Some("On the road: ü")), ("Two", Some("On the road: ü / Far")), ("Three", None)]);
-    assert_eq!((entries[0].added, entries[0].tracks), (1_700_000_000, Some(9)));
+    assert_eq!((entries[0].added, entries[0].tracks), (1_700_000_000, None));
     assert_eq!((entries[0].by.as_deref(), entries[0].link.to_string()), (Some("someone"), one));
   }
 
@@ -338,7 +314,7 @@ mod tests {
   }
 
   #[test]
-  fn reads_many_albums_at_once() {
+  fn albums_have_their_artist() {
     use librespot_protocol::metadata as proto;
     let mut album = proto::Album::new();
     album.set_gid(vec![7; 16]);
@@ -347,24 +323,9 @@ mod tests {
     artist.set_gid(vec![8; 16]);
     artist.set_name("The Paper Lanterns".into());
     album.artist.push(artist);
-    let uri = format!("spotify:album:{ID}");
-    let data = |value: Option<Vec<u8>>| EntityExtensionData {
-      entity_uri: uri.clone(),
-      extension_data: match value {
-        Some(value) => MessageField::some(protobuf::well_known_types::any::Any { value, ..Default::default() }),
-        None => MessageField::none(),
-      },
-      ..Default::default()
-    };
-    let array = EntityExtensionDataArray {
-      extension_data: vec![data(None), data(Some(album.write_to_bytes().unwrap()))],
-      ..Default::default()
-    };
-    let reply = BatchedExtensionResponse { extended_metadata: vec![array], ..Default::default() };
-    let albums = read_metadata::<Album>(&reply, &HashMap::from([(uri.as_str(), 5)]));
-    let entries: Vec<_> = albums.into_iter().map(from_album).collect();
-    assert_eq!(entries.len(), 1);
-    assert_eq!((entries[0].title().as_str(), entries[0].added), ("Slow Tide – The Paper Lanterns", 5));
+    let uri = SpotifyUri::from_uri(&format!("spotify:album:{ID}")).unwrap();
+    let entry = from_album((Link::parse(&uri.to_string()).unwrap(), 5, Album::parse(&album, &uri).unwrap()));
+    assert_eq!((entry.title().as_str(), entry.added), ("Slow Tide – The Paper Lanterns", 5));
   }
 
   #[test]

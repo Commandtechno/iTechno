@@ -15,6 +15,7 @@ use super::pictures::Picture;
 use super::{App, Message};
 use crate::library::{self, Entry, Library};
 use crate::link::{Kind, Link};
+use crate::spotify::Details;
 use crate::{sources, spotify, sync};
 
 const KINDS: [(Option<Kind>, &str); 4] =
@@ -32,8 +33,10 @@ pub struct Browser {
   selected: usize,
   /// The covers looked up so far, with nothing for those that are not there.
   covers: HashMap<Link, Option<Arc<Vec<u8>>>>,
-  /// Whether one is being looked up. That is one at a time, so moving through the list skips most.
-  loading_cover: bool,
+  /// How many tracks of a playlist would be synced, for those looked up since the library was loaded.
+  counts: HashMap<Link, Option<usize>>,
+  /// Whether one of them is being looked up. That is one at a time, so moving through the list skips most.
+  looking: bool,
 }
 
 impl Browser {
@@ -88,8 +91,9 @@ impl App {
     }
     library.sort(self.settings.order);
     self.browser.library = Some(library);
-    // some may work now
+    // some may work or have changed now
     self.browser.covers.retain(|_, cover| cover.is_some());
+    self.browser.counts.clear();
     self.select_entry(selected.filter(|_| self.browser.selected > 0));
   }
 
@@ -202,28 +206,35 @@ impl App {
     keys
   }
 
-  /// The cover of what is selected. The first time, this has it looked up.
-  pub fn library_cover(&mut self) -> Option<Picture> {
-    if !self.pictures.on() || self.has_link() {
-      return None;
-    }
-    let entry = self.selected_entry()?;
+  /// Has the cover of what is selected looked up, and how much of a playlist would be synced, unless that was done.
+  pub fn look_closer(&mut self) {
+    let Some(session) = self.browser.session.clone().filter(|_| !self.browser.looking && !self.has_link()) else {
+      return;
+    };
+    let Some(entry) = self.selected_entry() else { return };
     let (link, known) = (entry.link.clone(), entry.cover.clone());
-    if let Some(cover) = self.browser.covers.get(&link) {
-      return cover.clone().map(Picture::Artwork);
-    }
-    if let Some(session) = self.browser.session.clone().filter(|_| !self.browser.loading_cover) {
-      self.browser.loading_cover = true;
+    let with_cover = self.pictures.on() && !self.browser.covers.contains_key(&link);
+    if with_cover || link.kind == Kind::Playlist && !self.browser.counts.contains_key(&link) {
+      self.browser.looking = true;
       let wanted = link.clone();
-      let cover = async move { spotify::entry_cover(&session, &wanted, known).await };
-      self.spawn(cover, |cover| Message::LibraryCover(link, cover.ok()));
+      let look = async move { Ok(spotify::details(&session, &wanted, known, with_cover).await) };
+      self.spawn(look, move |details| Message::LibraryDetails(link, details.ok(), with_cover));
     }
-    None
   }
 
-  pub fn library_cover_loaded(&mut self, link: Link, cover: Option<Vec<u8>>) {
-    self.browser.loading_cover = false;
-    self.browser.covers.insert(link, cover.map(Arc::new));
+  pub fn looked_closer(&mut self, link: Link, details: Option<Details>, with_cover: bool) {
+    self.browser.looking = false;
+    let (tracks, cover) = details.map_or((None, None), |details| (details.tracks, details.cover));
+    if with_cover {
+      self.browser.covers.insert(link.clone(), cover.map(Arc::new));
+    }
+    self.browser.counts.insert(link, tracks);
+  }
+
+  /// The cover of what is selected, once it is there.
+  pub fn library_cover(&self) -> Option<Picture> {
+    let entry = self.selected_entry().filter(|_| self.pictures.on() && !self.has_link())?;
+    self.browser.covers.get(&entry.link)?.clone().map(Picture::Artwork)
   }
 
   pub fn library_count(&self) -> String {
@@ -281,7 +292,11 @@ impl App {
     for (row, (at, entry)) in list.rows().zip(entries.iter().enumerate().skip(above)) {
       self.draw_entry(frame, row, entry, at == self.browser.selected);
     }
-    let text = offer.or_else(|| Some(vec![Line::raw(about(entries.get(self.browser.selected)?)).dim()]));
+    let text = offer.or_else(|| {
+      let entry = entries.get(self.browser.selected)?;
+      let tracks = entry.tracks.or_else(|| self.browser.counts.get(&entry.link).copied().flatten());
+      Some(vec![Line::raw(about(entry, tracks)).dim()])
+    });
     frame.render_widget(Paragraph::new(text.unwrap_or_default()).wrap(Wrap { trim: false }), detail);
   }
 
@@ -335,7 +350,7 @@ impl App {
 }
 
 /// "Album by Someone, 12 tracks", and the folder of a playlist.
-fn about(entry: &Entry) -> String {
+fn about(entry: &Entry, tracks: Option<usize>) -> String {
   let mut text = match entry.link.kind {
     Kind::Playlist => "Playlist",
     Kind::LikedSongs => "Every song you liked",
@@ -347,7 +362,7 @@ fn about(entry: &Entry) -> String {
   if let Some(by) = &entry.by {
     text += &format!(" by {by}");
   }
-  if let Some(tracks) = entry.tracks {
+  if let Some(tracks) = tracks {
     text += &format!(", {}", sync::count(tracks));
   }
   if let Some(folder) = &entry.folder {
