@@ -7,9 +7,10 @@ use mp4ameta::Tag;
 
 use crate::{Res, run};
 
-/// Converts to 256k AAC, as Music does not read Ogg.
-pub fn convert(ogg: &Path, m4a: &Path) -> Res<()> {
-  run(Command::new("afconvert").args(["-f", "m4af", "-d", "aac", "-b", "256000", "-q", "127"]).arg(ogg).arg(m4a))?;
+/// Converts to AAC with this many bits per second, as Music does not read Ogg.
+pub fn convert(ogg: &Path, m4a: &Path, bits: u32) -> Res<()> {
+  let bits = bits.to_string();
+  run(Command::new("afconvert").args(["-f", "m4af", "-d", "aac", "-b", &bits, "-q", "127"]).arg(ogg).arg(m4a))?;
   Ok(())
 }
 
@@ -17,6 +18,13 @@ pub fn convert(ogg: &Path, m4a: &Path) -> Res<()> {
 pub fn add_lyrics(m4a: &Path, lyrics: String) -> Res<()> {
   let mut tag = Tag::read_from_path(m4a)?;
   tag.set_lyrics(lyrics);
+  Ok(tag.write_to_path(m4a)?)
+}
+
+/// Writes when it came out into the file itself, as Music has no way to set more than the year.
+pub fn add_date(m4a: &Path, date: &str) -> Res<()> {
+  let mut tag = Tag::read_from_path(m4a)?;
+  tag.set_year(date);
   Ok(tag.write_to_path(m4a)?)
 }
 
@@ -49,15 +57,17 @@ mod tests {
     let folder = test_folder("lyrics_leave_the_audio_alone");
     let [wav, m4a, before, after] = ["a.wav", "a.m4a", "before.wav", "after.wav"].map(|name| folder.join(name));
     fs::write(&wav, tone()).unwrap();
-    convert(&wav, &m4a).unwrap();
+    convert(&wav, &m4a, 256_000).unwrap();
     let decode = |to: &Path| {
       run(Command::new("afconvert").args(["-f", "WAVE", "-d", "LEI16"]).arg(&m4a).arg(to)).unwrap();
     };
     decode(&before);
     let lyrics = "Première ligne\n二行目 & <three>\n\n".to_owned() + &"A long song\n".repeat(2000);
     add_lyrics(&m4a, lyrics.clone()).unwrap();
+    add_date(&m4a, "2026-01-02T03:04:00Z").unwrap();
     decode(&after);
-    assert_eq!(Tag::read_from_path(&m4a).unwrap().lyrics(), Some(lyrics.as_str()));
+    let tag = Tag::read_from_path(&m4a).unwrap();
+    assert_eq!((tag.lyrics(), tag.year()), (Some(lyrics.as_str()), Some("2026-01-02T03:04:00Z")));
     assert_eq!(fs::read(&before).unwrap(), fs::read(&after).unwrap());
   }
 }

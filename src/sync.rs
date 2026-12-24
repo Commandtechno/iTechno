@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use librespot_core::{Session, SpotifyUri};
 
-use crate::link::Link;
+use crate::link::{Kind, Link};
 use crate::sources::Source;
 use crate::{Res, audio, music, sources, spotify};
 
@@ -75,9 +75,10 @@ pub async fn size(data: &Path, link: &Link) -> Res<(String, usize)> {
   }
 }
 
-/// "1 track", or "2 tracks".
-pub fn count(tracks: usize) -> String {
-  format!("{tracks} track{}", if tracks == 1 { "" } else { "s" })
+/// "1 track", or "2 tracks", or "3 episodes" of a podcast.
+pub fn count(kind: Kind, tracks: usize) -> String {
+  let what = if matches!(kind, Kind::Show | Kind::Episode) { "episode" } else { "track" };
+  format!("{tracks} {what}{}", if tracks == 1 { "" } else { "s" })
 }
 
 /// How many hours Spotify takes to hand out this many tracks: about 25 at once, and then 120 an hour.
@@ -110,6 +111,10 @@ pub async fn sync(links: &[Link], data: &Path, report: &(impl Fn(Event) + Sync))
       Ok(()) => report(Event::Synced { link: link.clone() }),
       // on its own, waiting is all it takes
       Err(e) if spotify::is_refusal(&*e) => report(Event::Postponed { link: link.clone() }),
+      // nothing went wrong, and the next sync cannot do better
+      Err(e) if e.is::<spotify::Unavailable>() => {
+        report(Event::Failed { link: link.clone(), error: e.to_string() });
+      }
       Err(e) => {
         report(Event::Failed { link: link.clone(), error: e.to_string() });
         failures += 1;
@@ -188,7 +193,7 @@ async fn add_first(
       added => return Ok((track.to_uri()?, added?)),
     }
   }
-  Err(spotify::Unavailable.into())
+  Err(spotify::Unavailable::TRACK.into())
 }
 
 /// Downloads a track into the Music library, returning its persistent ID there.
@@ -205,7 +210,7 @@ async fn add_track(session: &Session, uri: &SpotifyUri, data: &Path, report: &(i
   Ok(id)
 }
 
-/// Downloads a track into `folder` as an AAC file that has its lyrics in it, and its cover.
+/// Downloads a track into `folder` as an AAC file that has its lyrics or its date in it, and its cover.
 async fn download(
   session: &Session,
   uri: &SpotifyUri,
@@ -223,7 +228,11 @@ async fn download(
     report(Event::NoLyrics { uri: track.uri.clone(), error: e.to_string() });
     None
   });
-  audio::convert(&ogg, &m4a)?;
+  // Spotify has episodes with 96k at most, so more would only take up space
+  audio::convert(&ogg, &m4a, if track.released.is_some() { 128_000 } else { 256_000 })?;
+  if let Some(date) = &track.released {
+    audio::add_date(&m4a, date)?;
+  }
   if let Some(lyrics) = lyrics {
     audio::add_lyrics(&m4a, lyrics)?;
   }

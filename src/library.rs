@@ -10,11 +10,12 @@ use crate::{Res, spotify};
 pub struct Entry {
   pub link: Link,
   pub name: String,
-  /// Who made it. Artists and Liked Songs have nobody here, nor do playlists of accounts whose name is not known.
+  /// Who made it, or the show that an episode is from. Artists and Liked Songs have nobody here, nor do playlists of
+  /// accounts whose name is not known.
   pub by: Option<String>,
   /// The folder that a playlist is in, with those around it.
   pub folder: Option<String>,
-  /// How many would be synced. Of playlists, that takes a closer look.
+  /// How many would be synced. Of playlists and shows, that takes a closer look.
   pub tracks: Option<usize>,
   /// When it was added to the library, like the other times in seconds since 1970, or 0 if Spotify does not say.
   pub added: i64,
@@ -30,7 +31,7 @@ impl Entry {
   /// What it is called on the list of things to sync.
   pub fn title(&self) -> String {
     match (&self.by, self.link.kind) {
-      (Some(by), Kind::Album) => format!("{} – {by}", self.name),
+      (Some(by), Kind::Album | Kind::Episode) => format!("{} – {by}", self.name),
       _ => self.name.clone(),
     }
   }
@@ -116,12 +117,13 @@ impl Library {
     self.entries.sort_by(|a, b| pin(a).cmp(&pin(b)).then_with(|| order.compare(a, b)));
   }
 
-  /// Those of a kind, or of all, that match what was typed. Liked Songs count as a playlist.
+  /// Those of a kind, or of all, that match what was typed. Liked Songs count as a playlist, and shows and episodes are
+  /// together. Among all, there are only episodes that were typed for, as they could be many and Spotify leaves them out.
   pub fn filter(&self, kind: Option<Kind>, text: &str) -> Vec<&Entry> {
-    let is_kind = |entry: &Entry| match kind {
-      None => true,
-      Some(Kind::Playlist) => entry.link.kind.is_list(),
-      Some(kind) => entry.link.kind == kind,
+    let is_kind = |entry: &Entry| match (kind, entry.link.kind) {
+      (None, Kind::Episode) => !text.trim().is_empty(),
+      (None, _) | (Some(Kind::Playlist), Kind::LikedSongs) | (Some(Kind::Show), Kind::Episode) => true,
+      (Some(kind), is) => is == kind,
     };
     self.entries.iter().filter(|entry| is_kind(entry) && entry.matches(text)).collect()
   }
@@ -248,5 +250,23 @@ pub mod tests {
     assert_eq!(names(&library, None, " tide paper "), ["Slow Tide"]);
     assert_eq!(names(&library, None, "weather"), ["Rainy Window"]);
     assert!(names(&library, Some(Kind::Artist), "tide").is_empty());
+  }
+
+  #[test]
+  fn has_single_episodes_with_the_podcasts() {
+    let mut library = sample();
+    for (kind, name) in [("show", "Tide Tables"), ("episode", "The Moon")] {
+      library.entries.push(Entry {
+        link: Link::parse(&format!("spotify:{kind}:37i9dQZF1DXcBWIGoYBM59")).unwrap(),
+        name: name.into(),
+        by: Some("Tide Tables".into()),
+        ..sample().entries.remove(0)
+      });
+    }
+    assert_eq!(names(&library, Some(Kind::Show), ""), ["Tide Tables", "The Moon"]);
+    assert_eq!(names(&library, Some(Kind::Show), "moon"), ["The Moon"]);
+    assert_eq!(names(&library, None, "").len(), 9);
+    assert_eq!(names(&library, None, "tide"), ["Slow Tide", "Tide Tables", "The Moon"]);
+    assert_eq!(names(&library, Some(Kind::Playlist), "").len(), 4);
   }
 }

@@ -1,7 +1,7 @@
 # iTechno
 
-Keeps your Spotify music in the Mac's Music library, in the background: playlists, Liked Songs, albums, tracks and
-artists. Finder syncs that library to an iPod.
+Keeps your Spotify music in the Mac's Music library, in the background: playlists, Liked Songs, albums, tracks, artists
+and podcasts. Finder syncs that library to an iPod.
 One Rust program; needs macOS, `cargo` and Spotify Premium.
 
 ```
@@ -15,12 +15,12 @@ Spotify library to add from, `x` removes something, `s` syncs and `q` quits, whi
 interface. `g` opens the setup again, to change the color or turn the hourly sync on or off. Its steps are numbered, and
 `1` to `6` go straight to one, except from the library, where numbers are part of what you look for.
 
-The library has your playlists, also those in folders, Liked Songs, saved albums and followed artists. Type to narrow it
-down, and pick with the arrow keys: `enter` adds something, or removes it if it has a `✓`. `←` and `→` go through the
-kinds, and `ctrl o` through the orders that Spotify has: Recents, Recently added, Alphabetical and Creator. What you
-pinned is always at the top. If Spotify does not say what you played last, there are no Recents. A playlist says how
-many tracks would be synced once you select it, without the podcasts and local files on it. A pasted link works too,
-there and on the main screen, also for what is not in your library.
+The library has your playlists, also those in folders, Liked Songs, saved albums, followed artists and podcasts. Type to
+narrow it down, and pick with the arrow keys: `enter` adds something, or removes it if it has a `✓`. `←` and `→` go
+through the kinds, and `ctrl o` through the orders that Spotify has: Recents, Recently added, Alphabetical and Creator.
+What you pinned is always at the top. If Spotify does not say what you played last, there are no Recents. A playlist
+says how many tracks would be synced once you select it, without the podcasts and local files on it. A pasted link works
+too, there and on the main screen, also for what is not in your library.
 
 Next to the list is the cover of what is selected, or of the track being downloaded: a picture in terminals that can
 show one, like Ghostty, kitty and iTerm2, and colored blocks in most others.
@@ -35,7 +35,7 @@ itechno uninstall                      # stop that; what was added stays
 ```
 
 - **Links**: from Share in Spotify, or `spotify:` addresses. Liked Songs are `https://open.spotify.com/collection/tracks`.
-  Podcasts and audiobooks do not work.
+  Audiobooks do not work, as Spotify does not hand them out.
 - **Login**: the setup, or else the first `sync` or `install`, shows up as the device "iTechno" in Spotify's device
   picker (same network). Select it once.
 - **Permission**: macOS asks to let your terminal control Music, and itechno itself once the hourly sync runs. It can
@@ -48,6 +48,11 @@ itechno uninstall                      # stop that; what was added stays
   from the single, and from the earlier release of two alike. One that was synced from a single stays when the album
   comes out. itechno says how many tracks that is before it adds them. Albums and tracks that you add yourself are
   always complete.
+- **Podcasts**: a show becomes a playlist with its newest five episodes, and a single episode only goes into the library.
+  They come as 128k AAC, with the show as artist and album and the genre Podcast, remember where you stopped, and are
+  left out of shuffle. An episode that is off the playlist stays in the library, and can be deleted in Music for good.
+  Some podcasts are hosted elsewhere and Spotify does not have their audio: itechno says so, and skips single episodes
+  like that.
 - **Hourly sync**: always syncs what was added by then, so `add` and `remove` need no new `install`. Only one sync
   runs at a time: one that starts during another stops right away, and leaves its work to the next.
 - **Lyrics**: plain text from Spotify, in the file itself, where Music and iPods show them. A track without any, or

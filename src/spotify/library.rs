@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use http::Method;
 use librespot_core::{Session, SpotifyUri};
-use librespot_metadata::{Album, Artist, Metadata};
+use librespot_metadata::{Album, Artist, Episode, Metadata, Show};
 use librespot_protocol::playlist4_external::SelectedListContent;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use protobuf::Message;
@@ -20,12 +20,13 @@ use crate::Res;
 use crate::library::{Entry, Library};
 use crate::link::{Kind, Link};
 
-/// Playlists, Liked Songs, albums and artists, each in the order that Spotify keeps them in.
+/// Playlists, Liked Songs, albums, artists and podcasts, each in the order that Spotify keeps them in.
 pub async fn library(session: &Session, data: &Path) -> Res<Library> {
-  let (playlists, saved, artists, pins, played) = tokio::join!(
+  let (playlists, saved, artists, podcasts, pins, played) = tokio::join!(
     playlists(session, data),
     collection::saved(session, "collection"),
     collection::saved(session, "artist"),
+    podcasts(session),
     in_time(collection::saved(session, "ylpin")),
     in_time(last_played(session)),
   );
@@ -39,6 +40,7 @@ pub async fn library(session: &Session, data: &Path) -> Res<Library> {
   entries.extend(liked_songs(&tracks));
   entries.extend(lost.keep("albums", albums).unwrap_or_default().into_iter().map(from_album));
   entries.extend(lost.keep("artists", artists).unwrap_or_default().into_iter().map(from_artist));
+  entries.extend(lost.keep("podcasts", podcasts).unwrap_or_default());
   if let (true, Some(error)) = (entries.is_empty(), lost.error) {
     return Err(error);
   }
@@ -79,19 +81,19 @@ impl Lost {
 
 /// What a closer look at something in the library finds, as far as Spotify says.
 pub struct Details {
-  /// How many tracks of a playlist would be synced.
+  /// How many tracks of a playlist or episodes of a show would be synced.
   pub tracks: Option<usize>,
   /// As a JPEG.
   pub cover: Option<Vec<u8>>,
 }
 
 pub async fn details(session: &Session, link: &Link, known: Option<Cover>, with_cover: bool) -> Details {
-  let is_playlist = link.kind == Kind::Playlist;
-  let contents = match is_playlist || with_cover && known.is_none() {
+  let counts = matches!(link.kind, Kind::Playlist | Kind::Show);
+  let contents = match counts || with_cover && known.is_none() {
     true => metadata::contents(session, link).await.ok(),
     false => None,
   };
-  let tracks = contents.as_ref().filter(|_| is_playlist).map(|contents| contents.tracks.len());
+  let tracks = contents.as_ref().filter(|_| counts).map(|contents| contents.tracks.len());
   let cover = match known.or(contents.map(|contents| contents.cover)).filter(|_| with_cover) {
     Some(cover) => metadata::cover(session, &cover).await.ok(),
     None => None,
@@ -123,7 +125,7 @@ fn read_played(reply: &[u8]) -> Option<HashMap<Link, i64>> {
     if at < 1_000_000_000_000 {
       return None;
     }
-    // podcasts are there too
+    // other things are there too
     if let Ok(link) = Link::parse(played["uri"].as_str()?) {
       let last = all.entry(link).or_insert(0);
       *last = at.div_euclid(1000).max(*last);
@@ -240,6 +242,49 @@ fn from_artist((link, added, artist): (Link, i64, Artist)) -> Entry {
   }
 }
 
+/// Followed shows and saved episodes. Audiobooks are among the shows, but cannot be synced.
+async fn podcasts(session: &Session) -> Res<Vec<Entry>> {
+  let (shows, episodes) =
+    tokio::try_join!(collection::saved(session, "show"), collection::saved(session, "listenlater"))?;
+  let (shows, episodes) = tokio::try_join!(look_up::<Show>(session, &shows), look_up::<Episode>(session, &episodes))?;
+  let shows = shows.into_iter().filter(|(_, _, show)| !show.is_audiobook).map(from_show);
+  Ok(
+    shows
+      .chain(episodes.into_iter().filter(|(_, _, episode)| !episode.is_audiobook_chapter).map(from_episode))
+      .collect(),
+  )
+}
+
+fn from_show((link, added, show): (Link, i64, Show)) -> Entry {
+  Entry {
+    link,
+    cover: metadata::picture(&show.covers),
+    name: show.name,
+    by: Some(show.publisher).filter(|by| !by.is_empty()),
+    folder: None,
+    tracks: None,
+    added,
+    played: None,
+    pinned: None,
+    place: 0,
+  }
+}
+
+fn from_episode((link, added, episode): (Link, i64, Episode)) -> Entry {
+  Entry {
+    link,
+    cover: metadata::picture(&episode.covers),
+    name: episode.name,
+    by: Some(episode.show_name).filter(|by| !by.is_empty()),
+    folder: None,
+    tracks: None,
+    added,
+    played: None,
+    pinned: None,
+    place: 0,
+  }
+}
+
 /// What was saved, with when that was. What Spotify has nothing on any more is left out.
 async fn look_up<M: Metadata + Clone>(session: &Session, saved: &[Saved]) -> Res<Vec<(Link, i64, M)>> {
   let known: Vec<(Link, i64, SpotifyUri)> = saved
@@ -255,6 +300,7 @@ async fn look_up<M: Metadata + Clone>(session: &Session, saved: &[Saved]) -> Res
 mod tests {
   use librespot_protocol::playlist4_external::{Item, MetaItem};
 
+  use super::super::podcasts;
   use super::*;
 
   const ID: &str = "37i9dQZF1DXcBWIGoYBM5M";
@@ -299,13 +345,13 @@ mod tests {
   fn reads_what_was_played_or_nothing() {
     let item = |time: &str| format!(r#"{{"uri":"spotify:album:{ID}","lastPlayedTime":{time}}}"#);
     let read = |items: &str| read_played(format!(r#"{{"playContexts":[{items}]}}"#).as_bytes());
-    let show = format!(r#"{{"uri":"spotify:show:{ID}","lastPlayedTime":"1700000009000"}}"#);
+    let other = r#"{"uri":"spotify:station:track:x","lastPlayedTime":"1700000009000"}"#;
     let liked = r#"{"uri":"spotify:user:someone:collection","lastPlayedTime":1700000002000}"#;
     let played =
-      read(&[item("1700000001000"), item("\"1700000005000\""), show.clone(), liked.into()].join(",")).unwrap();
+      read(&[item("1700000001000"), item("\"1700000005000\""), other.into(), liked.into()].join(",")).unwrap();
     let album = Link::parse(&format!("spotify:album:{ID}")).unwrap();
     assert_eq!(played, HashMap::from([(album, 1_700_000_005), (Link::liked_songs(), 1_700_000_002)]));
-    for other in ["", &show, &item("1700000001"), &item("null"), r#"{"lastPlayedTime":1700000001000}"#] {
+    for other in ["", other, &item("1700000001"), &item("null"), r#"{"lastPlayedTime":1700000001000}"#] {
       assert_eq!(read(other), None, "{other}");
     }
     for other in ["", "[]", "{}", r#"{"playContexts":{}}"#] {
@@ -326,6 +372,14 @@ mod tests {
     let uri = SpotifyUri::from_uri(&format!("spotify:album:{ID}")).unwrap();
     let entry = from_album((Link::parse(&uri.to_string()).unwrap(), 5, Album::parse(&album, &uri).unwrap()));
     assert_eq!((entry.title().as_str(), entry.added), ("Slow Tide – The Paper Lanterns", 5));
+  }
+
+  #[test]
+  fn episodes_go_by_their_show() {
+    let episode = podcasts::tests::episode(7, 3, true);
+    let link = Link::parse(&episode.id.to_string()).unwrap();
+    let entry = from_episode((link, 5, episode));
+    assert_eq!((entry.title().as_str(), entry.by.as_deref()), ("Day 3 – Tide Tables", Some("Tide Tables")));
   }
 
   #[test]

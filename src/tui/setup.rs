@@ -255,7 +255,7 @@ impl App {
     frame.render_widget(Line::raw(step.title()).bold(), title);
     match step {
       Step::Color => self.draw_colors(frame, content),
-      Step::Library => self.draw_library(frame, content),
+      Step::Library => self.draw_library(frame, content, content.width),
       _ => frame.render_widget(Paragraph::new(self.step_text(step)).wrap(Wrap { trim: false }), content),
     }
   }

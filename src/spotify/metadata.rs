@@ -5,8 +5,8 @@ use librespot_metadata::image::Images;
 use librespot_metadata::{Album, Artist, Metadata, Playlist};
 
 use super::batch::batch;
-use super::collection;
 use super::recordings::Release;
+use super::{collection, podcasts};
 use crate::Res;
 use crate::link::{Kind, Link};
 
@@ -39,7 +39,9 @@ pub struct Track {
   pub year: i32,
   pub number: i32,
   pub disc_number: i32,
-  cover: Option<FileId>,
+  /// The date and time that an episode came out, as files have it.
+  pub released: Option<String>,
+  pub cover: Option<FileId>,
 }
 
 pub async fn contents(session: &Session, link: &Link) -> Res<Contents> {
@@ -59,6 +61,8 @@ pub async fn contents(session: &Session, link: &Link) -> Res<Contents> {
       Ok(Contents { name: by(&track.name, &track.artists), tracks: vec![uri], cover, releases: vec![] })
     }
     Kind::Artist => artist(session, &link.uri()?).await,
+    Kind::Show => podcasts::show(session, &link.uri()?).await,
+    Kind::Episode => podcasts::episode(session, &link.uri()?).await,
   }
 }
 
@@ -115,7 +119,7 @@ fn names(artists: &[Artist]) -> String {
   artists.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", ")
 }
 
-fn largest(images: &Images) -> Option<FileId> {
+pub fn largest(images: &Images) -> Option<FileId> {
   images.iter().max_by_key(|image| image.width).map(|image| image.id)
 }
 
@@ -158,6 +162,9 @@ pub async fn cover(session: &Session, cover: &Cover) -> Res<Vec<u8>> {
 }
 
 pub async fn track(session: &Session, uri: &SpotifyUri) -> Res<Track> {
+  if let SpotifyUri::Episode { .. } = uri {
+    return podcasts::track(session, uri).await;
+  }
   let track = librespot_metadata::Track::get(session, uri).await?;
   Ok(Track {
     uri: uri.to_uri()?,
@@ -166,13 +173,14 @@ pub async fn track(session: &Session, uri: &SpotifyUri) -> Res<Track> {
     year: track.album.date.as_utc().year(),
     number: track.number,
     disc_number: track.disc_number,
+    released: None,
     cover: largest(&track.album.covers),
     title: track.name,
     album: track.album.name,
   })
 }
 
-/// The album cover, as a JPEG.
+/// The cover of the album or episode, as a JPEG.
 pub async fn artwork(session: &Session, track: &Track) -> Res<Vec<u8>> {
   let id = track.cover.ok_or("no cover")?;
   Ok(session.spclient().get_image(&id).await?.to_vec())
