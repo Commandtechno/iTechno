@@ -61,8 +61,10 @@ pub async fn look_up(data: &Path) -> Res<()> {
 
 /// The name of something, and how many tracks it has. This works during a sync too.
 pub async fn size(data: &Path, link: &Link) -> Res<(String, usize)> {
-  let contents = spotify::contents(&spotify::connect(data).await?, link).await?;
-  Ok((contents.name, contents.tracks.len()))
+  let session = spotify::connect(data).await?;
+  let contents = spotify::contents(&session, link).await?;
+  let tracks = spotify::recordings(&session, &contents).await?.len();
+  Ok((contents.name, tracks))
 }
 
 /// "1 track", or "2 tracks".
@@ -120,35 +122,32 @@ async fn sync_one(
   report: &(impl Fn(Event) + Sync),
 ) -> Res<()> {
   let contents = spotify::contents(session, link).await?;
-  let mut missing = HashSet::new();
-  for track in &contents.tracks {
-    missing.insert(track.to_uri()?);
-  }
-  missing.retain(|track| !library.contains_key(track));
+  let tracks = spotify::recordings(session, &contents).await?;
+  let missing: HashSet<_> =
+    tracks.iter().filter(|versions| synced(versions, library).is_none()).map(|versions| &versions[0]).collect();
   report(Event::Started {
     link: link.clone(),
     name: contents.name.clone(),
-    tracks: contents.tracks.len(),
+    tracks: tracks.len(),
     missing: missing.len(),
   });
   // only for show, so no reason to fail
   let _ = sources::set_name(data, link, &contents.name);
   update_cover(session, link, contents.cover, data);
   let mut wanted = Vec::new();
-  for track in &contents.tracks {
-    let track_uri = track.to_uri()?;
-    if !library.contains_key(&track_uri) && !session.is_invalid() {
-      match add_track(session, track, data, report).await {
-        Ok(id) => {
-          library.insert(track_uri.clone(), id);
+  for versions in &tracks {
+    if synced(versions, library).is_none() && !session.is_invalid() {
+      match add_first(session, versions, data, report).await {
+        Ok((track, id)) => {
+          library.insert(track, id);
         }
         Err(e) => {
-          report(Event::TrackFailed { uri: track_uri.clone(), error: e.to_string() });
+          report(Event::TrackFailed { uri: versions[0].to_uri()?, error: e.to_string() });
           *failures += 1;
         }
       }
     }
-    wanted.extend(library.get(&track_uri).cloned());
+    wanted.extend(synced(versions, library).cloned());
   }
   if link.kind.is_list() {
     music::mirror(&link.to_string(), &contents.name, &wanted)?;
@@ -157,6 +156,29 @@ async fn sync_one(
     return Err("lost the connection to Spotify".into());
   }
   Ok(())
+}
+
+/// The persistent ID of a track in Music, if any of its versions is there. That one stays, even when a better one comes
+/// out later.
+fn synced<'a>(versions: &[SpotifyUri], library: &'a HashMap<String, String>) -> Option<&'a String> {
+  versions.iter().find_map(|track| library.get(&track.to_uri().ok()?))
+}
+
+/// Adds the best version of a track that Spotify has: albums can be announced before they are out, and a single from
+/// one already be. Returns which one it was, with its persistent ID.
+async fn add_first(
+  session: &Session,
+  versions: &[SpotifyUri],
+  data: &Path,
+  report: &(impl Fn(Event) + Sync),
+) -> Res<(String, String)> {
+  for track in versions {
+    match add_track(session, track, data, report).await {
+      Err(e) if e.is::<spotify::Unavailable>() => (),
+      added => return Ok((track.to_uri()?, added?)),
+    }
+  }
+  Err(spotify::Unavailable.into())
 }
 
 /// Downloads a track into the Music library, returning its persistent ID there.
@@ -204,6 +226,21 @@ mod tests {
   use super::*;
   use crate::paths::Paths;
   use crate::test_folder;
+
+  #[test]
+  fn any_version_in_music_will_do() {
+    let [album, single, other] =
+      ["M", "N", "P"].map(|end| SpotifyUri::from_uri(&format!("spotify:track:37i9dQZF1DXcBWIGoYBM5{end}")).unwrap());
+    let mut library = HashMap::from([(single.to_uri().unwrap(), "from the single".to_owned())]);
+    let versions = [album.clone(), single.clone()];
+    // synced from the single before the album came out
+    assert_eq!(synced(&versions, &library).unwrap(), "from the single");
+    // the album itself, when it was added too, is complete
+    assert_eq!(synced(std::slice::from_ref(&album), &library), None);
+    assert_eq!(synced(&[other], &library), None);
+    library.insert(album.to_uri().unwrap(), "from the album".into());
+    assert_eq!(synced(&versions, &library).unwrap(), "from the album");
+  }
 
   /// Goes as far as Music would take over: ITECHNO_TRACK=spotify:track:ID cargo test --locked -- --ignored --nocapture
   #[tokio::test(flavor = "multi_thread")]

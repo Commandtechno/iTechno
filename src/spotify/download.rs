@@ -1,5 +1,7 @@
 //! Audio from Spotify. Derived from oggify (https://github.com/pisto/oggify, see LICENSE).
 
+use std::error::Error;
+use std::fmt;
 use std::io::Read;
 use std::time::Duration;
 
@@ -8,6 +10,18 @@ use librespot_core::{FileId, Session, SpotifyUri};
 use librespot_metadata::audio::{AudioFileFormat, AudioItem};
 
 use crate::Res;
+
+/// Spotify does not have this track, or not in the user's country, or not yet.
+#[derive(Debug)]
+pub struct Unavailable;
+
+impl fmt::Display for Unavailable {
+  fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+    f.write_str("not available on Spotify")
+  }
+}
+
+impl Error for Unavailable {}
 
 fn ogg_file(item: &AudioItem) -> Option<FileId> {
   use AudioFileFormat::*;
@@ -26,7 +40,7 @@ pub async fn download(session: &Session, uri: &SpotifyUri) -> Res<Vec<u8>> {
       }
     }
   }
-  let file = ogg_file(&item).ok_or("not available on Spotify")?;
+  let file = ogg_file(&item).ok_or(Unavailable)?;
   let SpotifyUri::Track { id } = item.track_id else { return Err("not a track".into()) };
 
   // Spotify hands out a burst of ~25 keys, then one every ~30s. A refused request costs nothing: keep asking.

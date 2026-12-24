@@ -6,6 +6,7 @@ use librespot_metadata::image::Images;
 use librespot_metadata::{Album, Artist, Metadata, Playlist};
 
 use super::collection;
+use super::recordings::Release;
 use crate::Res;
 use crate::link::{Kind, Link};
 
@@ -14,6 +15,8 @@ pub struct Contents {
   pub name: String,
   pub tracks: Vec<SpotifyUri>,
   pub cover: Cover,
+  /// What the tracks are on, if this is an artist.
+  pub releases: Vec<Release>,
 }
 
 /// What a cover is made from. While this stays the same, so does the cover.
@@ -45,13 +48,13 @@ pub async fn contents(session: &Session, link: &Link) -> Res<Contents> {
       let album = Album::get(session, &link.uri()?).await?;
       let tracks: Vec<_> = album.tracks().cloned().collect();
       let cover = picture(&album.covers, &tracks);
-      Ok(Contents { name: by(&album.name, &album.artists), tracks, cover })
+      Ok(Contents { name: by(&album.name, &album.artists), tracks, cover, releases: vec![] })
     }
     Kind::Track => {
       let uri = link.uri()?;
       let track = librespot_metadata::Track::get(session, &uri).await?;
       let cover = picture(&track.album.covers, &[]);
-      Ok(Contents { name: by(&track.name, &track.artists), tracks: vec![uri], cover })
+      Ok(Contents { name: by(&track.name, &track.artists), tracks: vec![uri], cover, releases: vec![] })
     }
     Kind::Artist => artist(session, &link.uri()?).await,
   }
@@ -69,7 +72,7 @@ async fn playlist(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
   } else {
     Cover::Tracks(tracks.iter().take(20).cloned().collect())
   };
-  Ok(Contents { name: playlist.name().to_owned(), tracks, cover })
+  Ok(Contents { name: playlist.name().to_owned(), tracks, cover, releases: vec![] })
 }
 
 /// The last one liked is the first, as in Spotify.
@@ -79,7 +82,7 @@ async fn liked_songs(session: &Session) -> Res<Contents> {
   saved.sort_by_key(|saved| std::cmp::Reverse(saved.at));
   let tracks = saved.iter().map(|saved| SpotifyUri::from_uri(&saved.uri)).collect::<Result<_, _>>()?;
   let cover = Cover::Picture("https://misc.scdn.co/liked-songs/liked-songs-300.jpg".into());
-  Ok(Contents { name: "Liked Songs".into(), tracks, cover })
+  Ok(Contents { name: "Liked Songs".into(), tracks, cover, releases: vec![] })
 }
 
 /// An artist's own albums, singles and EPs. Compilations and releases of others are left out.
@@ -95,7 +98,8 @@ async fn artist(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
   let tracks: Vec<_> = albums.iter().flat_map(Album::tracks).filter(|track| seen.insert(*track)).cloned().collect();
   let portraits = if artist.portraits.is_empty() { &artist.portrait_group } else { &artist.portraits };
   let cover = picture(portraits, &tracks);
-  Ok(Contents { name: artist.name, tracks, cover })
+  let releases = albums.iter().map(Release::new).collect::<Res<_>>()?;
+  Ok(Contents { name: artist.name, tracks, cover, releases })
 }
 
 /// The name of a release or track with its main artist, as names alone say little in a list.
