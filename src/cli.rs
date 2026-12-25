@@ -19,8 +19,8 @@ const USAGE: &str = "Usage: itechno                  open the interface, in a te
        itechno install          sync all of it every hour, in the background
        itechno uninstall        stop the hourly sync; what was added stays
 
-Links can lead to playlists, albums, tracks, artists and Liked Songs
-(https://open.spotify.com/collection/tracks).";
+Links can lead to playlists, albums, tracks, artists, podcasts, single episodes
+and Liked Songs (https://open.spotify.com/collection/tracks).";
 const NOTHING: &str = "Nothing to sync yet. Add something with: itechno add LINK";
 
 pub async fn start(args: &[String], paths: &Paths) -> Res<()> {
@@ -94,7 +94,7 @@ async fn add(links: &[Link], paths: &Paths) -> Res<()> {
 async fn wants_artist(link: &Link, data: &Path) -> Res<bool> {
   log_in(data).await?;
   let (name, tracks) = sync::size(data, link).await?;
-  let count = sync::count(tracks);
+  let count = sync::count(link.kind, tracks);
   let mut about = format!("{name}: {count} on albums, singles and EPs, and new ones as they come out.\n");
   match sync::hours(tracks) {
     0 => (),
@@ -157,7 +157,7 @@ async fn log_in(data: &Path) -> Res<()> {
 
 fn print(event: Event) {
   match event {
-    Event::Started { name, tracks, .. } => println!("{name}: {}", sync::count(tracks)),
+    Event::Started { link, name, tracks, .. } => println!("{name}: {}", sync::count(link.kind, tracks)),
     Event::Track { artist, title } => println!("  {artist} - {title}"),
     Event::NoLyrics { uri, error } => eprintln!("  {uri}: no lyrics: {error}"),
     Event::TrackFailed { uri, error } => eprintln!("  {uri}: {error}"),

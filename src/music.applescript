@@ -18,9 +18,9 @@ end run
 -- Persistent IDs of the synced tracks, then their comments in the same order, one per line.
 on library()
 	tell application "Music"
-		if (count of (tracks of library playlist 1 whose comment starts with "spotify:track:")) is 0 then return ""
-		set ids to persistent ID of (tracks of library playlist 1 whose comment starts with "spotify:track:")
-		set uris to comment of (tracks of library playlist 1 whose comment starts with "spotify:track:")
+		if (count of (tracks of library playlist 1 whose comment starts with "spotify:")) is 0 then return ""
+		set ids to persistent ID of (tracks of library playlist 1 whose comment starts with "spotify:")
+		set uris to comment of (tracks of library playlist 1 whose comment starts with "spotify:")
 	end tell
 	return (ids & uris) as text
 end library
@@ -45,9 +45,16 @@ on addTrack({uri, audioPath, coverPath, title, artistName, albumName, albumArtis
 			set artist of t to artistName
 			set album of t to albumName
 			set album artist of t to albumArtist
-			set year of t to releaseYear as integer
-			set track number of t to trackNumber as integer
-			set disc number of t to discNumber as integer
+			if uri starts with "spotify:episode:" then
+				-- Music has no podcasts of its own, so this is as close as it gets. The date is in the file already
+				set genre of t to "Podcast"
+				set bookmarkable of t to true
+				set shufflable of t to false
+			else
+				set year of t to releaseYear as integer
+				set track number of t to trackNumber as integer
+				set disc number of t to discNumber as integer
+			end if
 			if coverPath is not "" then set data of artwork 1 of t to cover
 			-- last: this is what makes the track count as synced
 			set comment of t to uri

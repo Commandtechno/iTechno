@@ -18,8 +18,13 @@ use crate::link::{Kind, Link};
 use crate::spotify::Details;
 use crate::{sources, spotify, sync};
 
-const KINDS: [(Option<Kind>, &str); 4] =
-  [(None, "All"), (Some(Kind::Playlist), "Playlists"), (Some(Kind::Album), "Albums"), (Some(Kind::Artist), "Artists")];
+const KINDS: [(Option<Kind>, &str); 5] = [
+  (None, "All"),
+  (Some(Kind::Playlist), "Playlists"),
+  (Some(Kind::Album), "Albums"),
+  (Some(Kind::Artist), "Artists"),
+  (Some(Kind::Show), "Podcasts"),
+];
 
 #[derive(Default)]
 pub struct Browser {
@@ -33,7 +38,7 @@ pub struct Browser {
   selected: usize,
   /// The covers looked up so far, with nothing for those that are not there.
   covers: HashMap<Link, Option<Arc<Vec<u8>>>>,
-  /// How many tracks of a playlist would be synced, for those looked up since the library was loaded.
+  /// How many tracks of a playlist or episodes of a show would be synced, for those looked up since the library was loaded.
   counts: HashMap<Link, Option<usize>>,
   /// Whether one of them is being looked up. That is one at a time, so moving through the list skips most.
   looking: bool,
@@ -217,7 +222,8 @@ impl App {
     keys
   }
 
-  /// Has the cover of what is selected looked up, and how much of a playlist would be synced, unless that was done.
+  /// Has the cover of what is selected looked up, and how much of a playlist or show would be synced, unless that was
+  /// done.
   pub fn look_closer(&mut self) {
     let Some(session) = self.browser.session.clone().filter(|_| !self.browser.looking && !self.has_link()) else {
       return;
@@ -225,7 +231,7 @@ impl App {
     let Some(entry) = self.selected_entry() else { return };
     let (link, known) = (entry.link.clone(), entry.cover.clone());
     let with_cover = self.pictures.on() && !self.browser.covers.contains_key(&link);
-    if with_cover || link.kind == Kind::Playlist && !self.browser.counts.contains_key(&link) {
+    if with_cover || matches!(link.kind, Kind::Playlist | Kind::Show) && !self.browser.counts.contains_key(&link) {
       self.browser.looking = true;
       let wanted = link.clone();
       let look = async move { Ok(spotify::details(&session, &wanted, known, with_cover).await) };
@@ -254,13 +260,15 @@ impl App {
   pub fn library_count(&self) -> String {
     match &self.browser.library {
       Some(_) if self.browser.loading => format!("{} loading", self.spinner()),
-      Some(library) => format!("{} in your library", library.entries.len()),
+      // as many as there are on the list of all
+      Some(library) => format!("{} in your library", library.filter(None, "").len()),
       None => String::new(),
     }
   }
 
   /// The field, the list and what there is to say about the selected one.
-  pub fn draw_library(&self, frame: &mut Frame, area: Rect) {
+  /// The line with the kinds and the order goes above the cover too, up to this width.
+  pub fn draw_library(&self, frame: &mut Frame, area: Rect, width: u16) {
     let roomy = u16::from(area.height >= 10);
     let offer = self.offer_text().map(|(text, _)| text);
     let [field, _, tabs, _, list, _, detail] = Layout::vertical([
@@ -276,7 +284,7 @@ impl App {
     .areas(area);
     self.draw_input(frame, field, "Type to filter, or paste a link");
     let says = if self.has_link() {
-      Some(vec![Line::raw("Links to playlists, albums, tracks, artists and Liked Songs work.").dim()])
+      Some(vec![Line::raw("Links to playlists, albums, tracks, artists, podcasts and Liked Songs work.").dim()])
     } else {
       self.library_says()
     };
@@ -288,9 +296,13 @@ impl App {
 
     let Some(library) = &self.browser.library else { return };
     let order = library.order(self.settings.order).name();
+    // lines up with the marks on the list, or with the edge of the page
+    let edge = order.len() as u16 + u16::from(width == area.width);
     let [left, right] =
-      Layout::horizontal([Constraint::Min(0), Constraint::Length(order.len() as u16 + 1)]).areas(tabs);
-    let kinds = KINDS.iter().flat_map(|(kind, name)| {
+      Layout::horizontal([Constraint::Min(0), Constraint::Length(edge)]).areas(Rect { width, ..tabs });
+    // where they do not all fit, the arrow keys still go through them
+    let fit = KINDS.iter().map(|(_, name)| name.len() + 2).sum::<usize>() <= usize::from(left.width) + 2;
+    let kinds = KINDS.iter().filter(|(kind, _)| fit || *kind == self.browser.kind).flat_map(|(kind, name)| {
       let name = if *kind == self.browser.kind { Span::raw(*name).bold().underlined() } else { Span::raw(*name).dim() };
       [name, Span::raw("  ")]
     });
@@ -371,13 +383,16 @@ fn about(entry: &Entry, tracks: Option<usize>) -> String {
     Kind::Album => "Album",
     Kind::Track => "Track",
     Kind::Artist => "Artist: albums, singles and EPs",
+    Kind::Show => "Podcast",
+    Kind::Episode => "Episode",
   }
   .to_owned();
   if let Some(by) = &entry.by {
-    text += &format!(" by {by}");
+    text += &format!(" {} {by}", if entry.link.kind == Kind::Episode { "of" } else { "by" });
   }
   if let Some(tracks) = tracks {
-    text += &format!(", {}", sync::count(tracks));
+    let newest = if entry.link.kind == Kind::Show { "its newest " } else { "" };
+    text += &format!(", {newest}{}", sync::count(entry.link.kind, tracks));
   }
   if let Some(folder) = &entry.folder {
     text += &format!(", in {folder}");

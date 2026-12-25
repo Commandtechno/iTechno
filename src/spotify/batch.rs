@@ -20,7 +20,8 @@ pub fn is_refusal(error: &(dyn Error + Send + Sync + 'static)) -> bool {
   error.downcast_ref::<librespot_core::Error>().is_some_and(|e| e.kind == ErrorKind::ResourceExhausted)
 }
 
-/// Albums, artists or tracks, in the order of `uris`, with nothing for those that Spotify has nothing on.
+/// Albums, artists, tracks, shows or episodes, in the order of `uris`, with nothing for those that Spotify has nothing
+/// on.
 pub async fn batch<M: Metadata + Clone>(session: &Session, uris: &[SpotifyUri]) -> Res<Vec<Option<M>>> {
   let ask = |request| async move { session.spclient().get_extended_metadata(request).await };
   let requests = uris.chunks(50).map(request).collect::<Res<Vec<_>>>()?;
@@ -44,7 +45,8 @@ pub async fn batch<M: Metadata + Clone>(session: &Session, uris: &[SpotifyUri]) 
   stream::iter(all).buffered(4).try_collect().await
 }
 
-fn is_nothing(kind: ErrorKind) -> bool {
+/// Whether this is how librespot says that Spotify does not have something, or not for this account.
+pub fn is_nothing(kind: ErrorKind) -> bool {
   use ErrorKind::*;
   matches!(kind, NotFound | FailedPrecondition | InvalidArgument | OutOfRange)
 }
@@ -56,7 +58,9 @@ fn request(uris: &[SpotifyUri]) -> Res<BatchedEntityRequest> {
       SpotifyUri::Album { .. } => ExtensionKind::ALBUM_V4,
       SpotifyUri::Artist { .. } => ExtensionKind::ARTIST_V4,
       SpotifyUri::Track { .. } => ExtensionKind::TRACK_V4,
-      _ => return Err("not an album, artist or track".into()),
+      SpotifyUri::Show { .. } => ExtensionKind::SHOW_V4,
+      SpotifyUri::Episode { .. } => ExtensionKind::EPISODE_V4,
+      _ => return Err("cannot be looked up with others".into()),
     };
     request.entity_request.push(EntityRequest {
       entity_uri: uri.to_uri()?,
@@ -96,7 +100,8 @@ mod tests {
 
   #[test]
   fn asks_for_many_at_once() {
-    let uris = ["album", "track", "artist"].map(|kind| SpotifyUri::from_uri(&format!("spotify:{kind}:{ID}")).unwrap());
+    let uris = ["album", "track", "artist", "show", "episode"]
+      .map(|kind| SpotifyUri::from_uri(&format!("spotify:{kind}:{ID}")).unwrap());
     let request = request(&uris).unwrap();
     let asked =
       request.entity_request.iter().map(|one| (one.entity_uri.as_str(), one.query[0].extension_kind.unwrap()));
@@ -104,9 +109,11 @@ mod tests {
       (format!("spotify:album:{ID}"), ExtensionKind::ALBUM_V4),
       (format!("spotify:track:{ID}"), ExtensionKind::TRACK_V4),
       (format!("spotify:artist:{ID}"), ExtensionKind::ARTIST_V4),
+      (format!("spotify:show:{ID}"), ExtensionKind::SHOW_V4),
+      (format!("spotify:episode:{ID}"), ExtensionKind::EPISODE_V4),
     ];
     assert!(asked.eq(wanted.iter().map(|(uri, kind)| (uri.as_str(), *kind))));
-    assert!(super::request(&[SpotifyUri::from_uri(&format!("spotify:show:{ID}")).unwrap()]).is_err());
+    assert!(super::request(&[SpotifyUri::from_uri(&format!("spotify:playlist:{ID}")).unwrap()]).is_err());
   }
 
   #[test]

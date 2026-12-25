@@ -86,6 +86,11 @@ impl Progress {
     }
   }
 
+  /// Whether something could not be synced, though nothing went wrong if the sync was fine.
+  pub fn failed(&self) -> bool {
+    self.states.values().any(|state| matches!(state.stage, Stage::Failed(_)))
+  }
+
   /// Whether something waits for the next sync.
   pub fn postponed(&self) -> bool {
     self.states.values().any(|state| matches!(state.stage, Stage::Postponed))
@@ -155,8 +160,8 @@ impl App {
     }
     let status = Line::raw(self.library_count()).dim();
     let content = self.draw_page(frame, "Add from Spotify", status, &keys, 36);
-    let content = self.draw_cover(frame, content, self.pictures.on(), 4);
-    self.draw_library(frame, content);
+    let list = self.draw_cover(frame, content, self.pictures.on(), 4);
+    self.draw_library(frame, list, content.width);
   }
 
   /// Draws the cover next to the list if there is room, this far down, and returns the area for the rest.
@@ -252,10 +257,10 @@ impl App {
         ])
       }
       Some(State { stage: Stage::Synced, tracks, failed: 0, .. }) => {
-        Line::styled(format!("{} ✓", sync::count(*tracks)), faint)
+        Line::styled(format!("{} ✓", sync::count(source.link.kind, *tracks)), faint)
       }
       Some(State { stage: Stage::Synced, tracks, failed, .. }) => {
-        Line::raw(format!("{} of {} !", tracks.saturating_sub(*failed), sync::count(*tracks)))
+        Line::raw(format!("{} of {} !", tracks.saturating_sub(*failed), sync::count(source.link.kind, *tracks)))
       }
     };
     let name = match &source.name {
@@ -263,8 +268,13 @@ impl App {
       None => Span::styled(source.to_string().replace("https://open.spotify.com/", ""), faint),
     };
     let kind = match source.link.kind {
-      Kind::Album | Kind::Track | Kind::Artist if source.name.is_some() => format!("  {}", source.link.kind.name()),
-      _ => String::new(),
+      Kind::Playlist | Kind::LikedSongs => "",
+      _ if source.name.is_none() => "",
+      Kind::Show => "  podcast",
+      Kind::Episode => "  episode",
+      Kind::Album => "  album",
+      Kind::Track => "  track",
+      Kind::Artist => "  artist",
     };
     let mark = if selected { "› " } else { "  " };
     let [left, _, right, _] = Layout::horizontal([
@@ -287,9 +297,11 @@ impl App {
     let selected = self.sources.get(self.selected);
     let text = if self.removing {
       let name = selected.and_then(|source| source.name.as_deref()).unwrap_or("this");
-      let keeps = match selected.is_some_and(|source| source.link.kind.is_list()) {
-        true => "Music keeps the playlist and its tracks.",
-        false => "Music keeps the tracks.",
+      let keeps = match selected.map(|source| source.link.kind) {
+        Some(Kind::Playlist | Kind::LikedSongs) => "Music keeps the playlist and its tracks.",
+        Some(Kind::Show) => "Music keeps the playlist and its episodes.",
+        Some(Kind::Episode) => "Music keeps the episode.",
+        _ => "Music keeps the tracks.",
       };
       vec![Line::raw(format!("Stop syncing {name}?")).bold(), Line::raw(keeps).dim()]
     } else if self.progress.running {

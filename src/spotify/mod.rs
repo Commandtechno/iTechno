@@ -8,6 +8,7 @@ mod library;
 mod login;
 mod lyrics;
 mod metadata;
+mod podcasts;
 mod recordings;
 
 pub use batch::is_refusal;

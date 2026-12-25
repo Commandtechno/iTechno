@@ -13,6 +13,9 @@ pub enum Kind {
   Album,
   Track,
   Artist,
+  /// A podcast.
+  Show,
+  Episode,
 }
 
 impl Kind {
@@ -24,12 +27,15 @@ impl Kind {
       Kind::Album => "album",
       Kind::Track => "track",
       Kind::Artist => "artist",
+      Kind::Show => "show",
+      Kind::Episode => "episode",
     }
   }
 
-  /// Whether Music gets a playlist of it. It already groups everything else by album and artist, and so do iPods.
+  /// Whether Music gets a playlist of it, which for a show has its newest episodes. Everything else is already grouped
+  /// by album and artist there, and on iPods too.
   pub fn is_list(self) -> bool {
-    matches!(self, Kind::Playlist | Kind::LikedSongs)
+    matches!(self, Kind::Playlist | Kind::LikedSongs | Kind::Show)
   }
 }
 
@@ -53,7 +59,7 @@ impl Link {
       return Ok(Link::liked_songs());
     }
     for pair in parts.windows(2) {
-      let kinds = [Kind::Playlist, Kind::Album, Kind::Track, Kind::Artist];
+      let kinds = [Kind::Playlist, Kind::Album, Kind::Track, Kind::Artist, Kind::Show, Kind::Episode];
       if let Some(kind) = kinds.into_iter().find(|kind| kind.name() == pair[0]) {
         let id = pair[1].split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
         let link = Link { kind, id: id.into() };
@@ -62,10 +68,10 @@ impl Link {
         }
       }
     }
-    const WORKS: &str = "Playlists, albums, tracks, artists and Liked Songs work.";
+    const WORKS: &str = "Playlists, albums, tracks, artists, podcasts and Liked Songs work.";
     Err(
-      if parts.iter().any(|part| ["show", "episode", "audiobook", "chapter"].contains(part)) {
-        format!("Podcasts and audiobooks cannot be synced: {text}. {WORKS}")
+      if parts.iter().any(|part| ["audiobook", "chapter"].contains(part)) {
+        format!("Audiobooks cannot be synced, as Spotify does not hand them out: {text}. {WORKS}")
       } else if parts.iter().any(|part| part.ends_with("spotify.link") || part.ends_with("app.link")) {
         format!("Short links do not say what they lead to: {text}. Open it, and copy the link from there.")
       } else {
@@ -104,7 +110,7 @@ mod tests {
 
   #[test]
   fn takes_links_and_addresses() {
-    for kind in ["playlist", "album", "track", "artist"] {
+    for kind in ["playlist", "album", "track", "artist", "show", "episode"] {
       let links = [
         format!("https://open.spotify.com/{kind}/{ID}"),
         format!("https://open.spotify.com/intl-de/{kind}/{ID}?si=0123abcd"),
@@ -129,14 +135,16 @@ mod tests {
   #[test]
   fn says_what_works_instead() {
     let error = |link: &str| Link::parse(link).unwrap_err().to_string();
-    for kind in ["show", "episode"] {
-      assert!(error(&format!("https://open.spotify.com/{kind}/{ID}")).starts_with("Podcasts and audiobooks cannot"));
+    for kind in ["audiobook", "chapter"] {
+      assert!(error(&format!("https://open.spotify.com/{kind}/{ID}")).starts_with("Audiobooks cannot be synced"));
     }
     assert!(error("https://spotify.link/abcdef").contains("copy the link from there"));
     for link in ["nonsense", "spotify:playlist:", "spotify:album:short", "https://open.spotify.com/collection/albums"] {
       assert_eq!(
         error(link),
-        format!("Not a link that can be synced: {link}. Playlists, albums, tracks, artists and Liked Songs work.")
+        format!(
+          "Not a link that can be synced: {link}. Playlists, albums, tracks, artists, podcasts and Liked Songs work."
+        )
       );
     }
   }

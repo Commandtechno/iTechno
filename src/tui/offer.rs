@@ -5,7 +5,7 @@ use ratatui::style::Stylize;
 use ratatui::text::Line;
 
 use super::{App, Message};
-use crate::link::Link;
+use crate::link::{Kind, Link};
 use crate::{sources, sync};
 
 pub struct Offer {
@@ -76,7 +76,7 @@ impl App {
       hours => format!(" That can take {hours} hours."),
     };
     let text = vec![
-      Line::raw(format!("Add {name}, with {}?", sync::count(*tracks))).bold(),
+      Line::raw(format!("Add {name}, with {}?", sync::count(Kind::Artist, *tracks))).bold(),
       Line::raw(format!("Albums, singles and EPs, also new ones.{time}")).dim(),
     ];
     Some((text, &[("y", "add"), ("n", "do not add")]))

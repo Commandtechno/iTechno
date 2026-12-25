@@ -180,7 +180,7 @@ mod tests {
     assert_eq!(lines(&data), [format!("{ONE}  Road trip"), TWO.to_owned()]);
     fs::write(data.join(FILE), "nonsense").unwrap();
     assert!(load(&data).err().unwrap().to_string().ends_with(
-      "playlists.txt: Not a link that can be synced: nonsense. Playlists, albums, tracks, artists and Liked Songs work."
+      "playlists.txt: Not a link that can be synced: nonsense. Playlists, albums, tracks, artists, podcasts and Liked Songs work."
     ));
     // a list that cannot be read is not overwritten
     assert!(add(&data, &Link::parse(ONE).unwrap()).is_err());

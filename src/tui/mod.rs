@@ -278,9 +278,10 @@ impl App {
       Message::SyncEnded(result) => {
         self.progress.end();
         self.refresh();
-        let good = match self.progress.postponed() {
-          true => "Synced, except for what waits for the next sync.",
-          false => "Music is up to date.",
+        let good = match (self.progress.postponed(), self.progress.failed()) {
+          (true, _) => "Synced, except for what waits for the next sync.",
+          (_, true) => "Synced, except for what Spotify does not have.",
+          _ => "Music is up to date.",
         };
         self.tell(result, good);
       }
@@ -716,6 +717,37 @@ mod tests {
   }
 
   #[test]
+  fn has_podcasts() {
+    let mut app = library_app("has_podcasts");
+    let mut library = crate::library::tests::sample();
+    let link = Link::parse("spotify:show:37i9dQZF1DXcBWIGoYBM5M").unwrap();
+    (library.entries[0].link, library.entries[0].name) = (link.clone(), "Tide Tables".into());
+    library.entries[7].link = Link::parse("spotify:episode:37i9dQZF1DXcBWIGoYBM5M").unwrap();
+    app.show_library(library);
+    // as many as the list of all has, which is without the episode
+    assert!(screen(&app, 80, 24).contains("7 in your library"));
+    press(&mut app, KeyCode::Left);
+    app.looked_closer(link, Some(spotify::Details { tracks: Some(5), cover: None }), false);
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("Artists  Podcasts") && shown.contains("› Tide Tables  Robin"), "{shown}");
+    assert!(shown.contains("Podcast by Robin, its newest 5 episodes"), "{shown}");
+    // next to a cover too, with the longest name for the order
+    app.pictures = pictures::tests::blocks();
+    app.settings.order = crate::library::Order::Added;
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("Artists  Podcasts") && shown.contains("Recently added"), "{shown}");
+    app.settings.order = crate::library::Order::Recents;
+    // too narrow for all kinds, but not for this one
+    let shown = screen(&app, 50, 24);
+    assert!(shown.contains("Podcasts  ") && shown.contains("Recents") && !shown.contains("Artists"), "{shown}");
+    press(&mut app, KeyCode::Enter);
+    press(&mut app, KeyCode::Esc);
+    assert!(screen(&app, 80, 24).contains("› Tide Tables  podcast"));
+    press(&mut app, KeyCode::Char('x'));
+    assert!(screen(&app, 80, 24).contains("Music keeps the playlist and its episodes."));
+  }
+
+  #[test]
   fn takes_links_in_the_library() {
     let mut app = library_app("takes_links_in_the_library");
     app.input(Input::Paste(LINKS.into()));
@@ -846,6 +878,9 @@ mod tests {
     let shown = screen(&app, 80, 24);
     assert!(shown.contains("next sync") && shown.contains("except for what waits for the next sync"), "{shown}");
     app.message(Message::Sync(sync::Event::Failed { link: two, error: "Spotify does not have it".into() }));
+    app.message(Message::SyncEnded(Ok(())));
+    let shown = screen(&app, 80, 24);
+    assert!(shown.contains("Synced, except for what Spotify does not have."), "{shown}");
     app.message(Message::SyncEnded(Err("2 failed, the next sync tries again".into())));
     let shown = screen(&app, 80, 24);
     assert!(shown.contains("8 of 9 tracks !") && shown.contains("not synced !"), "{shown}");

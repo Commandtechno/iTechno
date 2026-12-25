@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use librespot_core::{Session, SpotifyUri};
 
-use crate::link::Link;
+use crate::link::{Kind, Link};
 use crate::sources::Source;
 use crate::{Res, audio, music, sources, spotify};
 
@@ -50,33 +50,41 @@ pub async fn look_up(data: &Path, added: &[Link]) -> Res<()> {
   let session = spotify::connect(data).await?;
   let ask = |link: Link| {
     let session = session.clone();
-    async move {
-      let contents = spotify::contents(&session, &link).await?;
-      Ok((contents.name, contents.cover))
-    }
+    async move { spotify::contents(&session, &link).await }
   };
   look_up_each(data, added, ask, |link, cover| update_cover(&session, link, cover, data)).await
 }
 
-async fn look_up_each<F: Future<Output = Res<(String, spotify::Cover)>>>(
+async fn look_up_each<F: Future<Output = Res<spotify::Contents>>>(
   data: &Path,
   added: &[Link],
   ask: impl Fn(Link) -> F,
   update_cover: impl Fn(&Link, spotify::Cover),
 ) -> Res<()> {
+  // a lookup that was interrupted may have found the name of one, but not said that it cannot be synced
+  let is_wanted = |source: &Source| is_new(data, source) || added.contains(&source.link);
   let mut result = Ok(());
-  for new in sources::load(data)?.iter().filter(|source| is_new(data, source)) {
-    match ask(new.link.clone()).await {
-      Ok((name, cover)) => {
-        sources::set_name(data, &new.link, &name)?;
-        update_cover(&new.link, cover);
-      }
-      Err(e) if added.contains(&new.link) => result = Err(e),
+  for Source { link, .. } in sources::load(data)?.iter().filter(|source| is_wanted(source)) {
+    let contents = ask(link.clone()).await;
+    if let Some((name, cover)) = about(&contents) {
+      sources::set_name(data, link, name)?;
+      update_cover(link, cover.clone());
+    }
+    match contents {
+      Err(e) if added.contains(link) => result = Err(e),
       // what was on the list before fails every time, which says nothing about the others
-      Err(_) => (),
+      _ => (),
     }
   }
   result
+}
+
+/// The name and the cover of what a link leads to. Spotify also has them for some of what cannot be synced.
+fn about(contents: &Res<spotify::Contents>) -> Option<(&str, &spotify::Cover)> {
+  match contents {
+    Ok(contents) => Some((&contents.name, &contents.cover)),
+    Err(e) => e.downcast_ref::<spotify::Unavailable>()?.about.as_ref().map(|(name, cover)| (name.as_str(), cover)),
+  }
 }
 
 /// The name of something, and how many tracks it has. This works during a sync too.
@@ -93,9 +101,10 @@ pub async fn size(data: &Path, link: &Link) -> Res<(String, usize)> {
   }
 }
 
-/// "1 track", or "2 tracks".
-pub fn count(tracks: usize) -> String {
-  format!("{tracks} track{}", if tracks == 1 { "" } else { "s" })
+/// "1 track", or "2 tracks", or "3 episodes" of a podcast.
+pub fn count(kind: Kind, tracks: usize) -> String {
+  let what = if matches!(kind, Kind::Show | Kind::Episode) { "episode" } else { "track" };
+  format!("{tracks} {what}{}", if tracks == 1 { "" } else { "s" })
 }
 
 /// How many hours Spotify takes to hand out this many tracks: about 25 at once, and then 120 an hour.
@@ -129,6 +138,10 @@ pub async fn sync(links: &[Link], data: &Path, report: &(impl Fn(Event) + Sync))
       // Waiting is all it takes. The others still get their turn: that is one more request each if it goes on, and one
       // that is refused every time would otherwise keep those after it from ever being synced.
       Err(e) if spotify::is_refusal(&*e) => report(Event::Postponed { link: link.clone() }),
+      // nothing went wrong, and the next sync cannot do better
+      Err(e) if e.is::<spotify::Unavailable>() => {
+        report(Event::Failed { link: link.clone(), error: e.to_string() });
+      }
       Err(e) => {
         report(Event::Failed { link: link.clone(), error: e.to_string() });
         failures += 1;
@@ -150,7 +163,13 @@ async fn sync_one(
   failures: &mut usize,
   report: &(impl Fn(Event) + Sync),
 ) -> Res<()> {
-  let contents = spotify::contents(session, link).await?;
+  let contents = spotify::contents(session, link).await;
+  if let Some((name, cover)) = about(&contents) {
+    // only for show, so no reason to fail
+    let _ = sources::set_name(data, link, name);
+    update_cover(session, link, cover.clone(), data);
+  }
+  let contents = contents?;
   let tracks = spotify::recordings(session, &contents).await?;
   let missing: HashSet<_> =
     tracks.iter().filter(|versions| synced(versions, library).is_none()).map(|versions| &versions[0]).collect();
@@ -160,9 +179,6 @@ async fn sync_one(
     tracks: tracks.len(),
     missing: missing.len(),
   });
-  // only for show, so no reason to fail
-  let _ = sources::set_name(data, link, &contents.name);
-  update_cover(session, link, contents.cover, data);
   let add = |versions| add_first(session, versions, data, report);
   let (wanted, refusal) = add_missing(&tracks, library, failures, report, || session.is_invalid(), add).await?;
   if link.kind.is_list() {
@@ -224,7 +240,7 @@ async fn add_first(
       added => return Ok((track.to_uri()?, added?)),
     }
   }
-  Err(spotify::Unavailable.into())
+  Err(spotify::Unavailable::TRACK.into())
 }
 
 /// Downloads a track into the Music library, returning its persistent ID there.
@@ -241,7 +257,7 @@ async fn add_track(session: &Session, uri: &SpotifyUri, data: &Path, report: &(i
   Ok(id)
 }
 
-/// Downloads a track into `folder` as an AAC file that has its lyrics in it, and its cover if there is one.
+/// Downloads a track into `folder` as an AAC file that has its lyrics or its date in it, and its cover if there is one.
 async fn download(
   session: &Session,
   uri: &SpotifyUri,
@@ -259,7 +275,11 @@ async fn download(
     report(Event::NoLyrics { uri: track.uri.clone(), error: e.to_string() });
     None
   });
-  audio::convert(&ogg, &m4a)?;
+  // Spotify has episodes with 96k at most, so more would only take up space
+  audio::convert(&ogg, &m4a, if track.released.is_some() { 128_000 } else { 256_000 })?;
+  if let Some(date) = &track.released {
+    audio::add_date(&m4a, date)?;
+  }
   if let Some(lyrics) = lyrics {
     audio::add_lyrics(&m4a, lyrics)?;
   }
@@ -329,7 +349,9 @@ mod tests {
     let data = test_folder("a_lookup_fails_only_for_what_was_added");
     let [gone, good] = ["M", "N"].map(|end| Link::parse(&format!("spotify:album:37i9dQZF1DXcBWIGoYBM5{end}")).unwrap());
     let ask = |link: Link| {
-      let found = if link == gone { Err("gone".into()) } else { Ok(("Good".into(), spotify::Cover::Tracks(vec![]))) };
+      let cover = spotify::Cover::Tracks(vec![]);
+      let good = spotify::Contents { name: "Good".into(), tracks: vec![], cover, releases: vec![] };
+      let found = if link == gone { Err("gone".into()) } else { Ok(good) };
       async { found }
     };
     let look_up = |added: &[Link]| {
@@ -346,6 +368,33 @@ mod tests {
     assert_eq!(look_up(&[]).await, Ok(()));
     let names: Vec<_> = sources::load(&data).unwrap().into_iter().map(|source| source.name).collect();
     assert_eq!(names, [None, Some("Good".into())]);
+  }
+
+  #[tokio::test]
+  async fn what_cannot_be_synced_is_looked_up_once() {
+    let data = test_folder("what_cannot_be_synced_is_looked_up_once");
+    let show = Link::parse("spotify:show:37i9dQZF1DXcBWIGoYBM5M").unwrap();
+    let asked = std::cell::Cell::new(0);
+    let look_up = |added: &[Link]| {
+      let (added, asked, data) = (added.to_vec(), &asked, &data);
+      let ask = move |_| {
+        asked.set(asked.get() + 1);
+        let about = Some(("Tide Tables".into(), spotify::Cover::Tracks(vec![])));
+        async { Err(spotify::Unavailable { why: "hosted elsewhere", about }.into()) }
+      };
+      let save = |link: &Link, cover| {
+        sources::set_cover(data, link, &sources::cover_file(data, link, &cover).unwrap(), b"cover").unwrap();
+      };
+      async move { look_up_each(data, &added, ask, save).await.map_err(|e| e.to_string()) }
+    };
+    sources::add(&data, &show).unwrap();
+    assert_eq!(look_up(std::slice::from_ref(&show)).await, Err("hosted elsewhere".into()));
+    let listed = sources::load(&data).unwrap();
+    assert_eq!(listed[0].name.as_deref(), Some("Tide Tables"));
+    assert!(!is_new(&data, &listed[0]));
+    assert_eq!((look_up(&[]).await, asked.get()), (Ok(()), 1));
+    // a lookup that starts over still says what is wrong with it
+    assert_eq!(look_up(&[show]).await, Err("hosted elsewhere".into()));
   }
 
   /// Goes as far as Music would take over: ITECHNO_TRACK=spotify:track:ID cargo test --locked -- --ignored --nocapture
