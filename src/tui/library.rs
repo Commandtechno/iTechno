@@ -37,6 +37,8 @@ pub struct Browser {
   counts: HashMap<Link, Option<usize>>,
   /// Whether one of them is being looked up. That is one at a time, so moving through the list skips most.
   looking: bool,
+  /// Whether the library was loaded again since that began, so that the answer can be an old one.
+  outdated: bool,
 }
 
 impl Browser {
@@ -46,7 +48,7 @@ impl Browser {
 }
 
 /// Whether this is meant as a link, and not as part of a name.
-fn is_link(text: &str) -> bool {
+pub fn is_link(text: &str) -> bool {
   let text = text.trim_start();
   text.starts_with("spotify:") || ["://", "spotify.com/", "spotify.link/"].iter().any(|part| text.contains(part))
 }
@@ -90,10 +92,19 @@ impl App {
       self.fail(format!("Could not load this from Spotify: {missing}. The rest is here, and links work."));
     }
     library.sort(self.settings.order);
-    self.browser.library = Some(library);
-    // some may work or have changed now
-    self.browser.covers.retain(|_, cover| cover.is_some());
+    // some may work or have changed now, except for covers that are known to be made from the same as before
+    let made_from = |library: &Library, link: &Link| {
+      library.entries.iter().find(|entry| entry.link == *link).and_then(|entry| entry.cover.clone())
+    };
+    if let Some(before) = &self.browser.library {
+      self.browser.covers.retain(|link, cover| {
+        let from = made_from(&library, link);
+        cover.is_some() && from.is_some() && from == made_from(before, link)
+      });
+    }
     self.browser.counts.clear();
+    self.browser.outdated = self.browser.looking;
+    self.browser.library = Some(library);
     self.select_entry(selected.filter(|_| self.browser.selected > 0));
   }
 
@@ -224,6 +235,9 @@ impl App {
 
   pub fn looked_closer(&mut self, link: Link, details: Option<Details>, with_cover: bool) {
     self.browser.looking = false;
+    if std::mem::take(&mut self.browser.outdated) {
+      return;
+    }
     let (tracks, cover) = details.map_or((None, None), |details| (details.tracks, details.cover));
     if with_cover {
       self.browser.covers.insert(link.clone(), cover.map(Arc::new));

@@ -22,7 +22,7 @@ pub struct Contents {
 }
 
 /// What a cover is made from. While this stays the same, so does the cover.
-#[derive(Clone, Hash)]
+#[derive(Clone, Hash, PartialEq)]
 pub enum Cover {
   /// The address of a picture.
   Picture(String),
