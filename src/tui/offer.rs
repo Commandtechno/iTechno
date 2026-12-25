@@ -9,7 +9,7 @@ use crate::link::Link;
 use crate::{sources, sync};
 
 pub struct Offer {
-  /// Tells it from another offer of the same artist, which this one may have been cancelled before.
+  /// Tells it from an earlier offer of the same artist that was cancelled.
   pub id: usize,
   link: Link,
   /// The name and how many tracks that is, once known.
