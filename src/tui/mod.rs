@@ -78,7 +78,7 @@ enum Message {
   Sync(sync::Event),
   SyncEnded(Result<(), String>),
   LookedUp(Result<(), String>),
-  Sized(Link, Result<(String, usize), String>),
+  Sized(usize, Result<(String, usize), String>),
   LibraryLoaded(Result<(spotify::Session, Library), String>),
   /// What a closer look found, and whether that was to have the cover.
   LibraryDetails(Link, Option<spotify::Details>, bool),
@@ -102,6 +102,8 @@ struct App {
   browser: Browser,
   /// Artists that may be added, if the user wants that much music.
   offers: VecDeque<Offer>,
+  /// How many there have been.
+  offered: usize,
   /// Whether what is selected is about to be removed.
   removing: bool,
   /// The outcome of the last thing that was done, and whether it is bad news.
@@ -141,6 +143,7 @@ impl App {
       input: None,
       browser: Browser::default(),
       offers: VecDeque::new(),
+      offered: 0,
       removing: false,
       notice: None,
       progress: Progress::default(),
@@ -277,7 +280,7 @@ impl App {
           self.fail(format!("Could not look this up on Spotify: {e}"));
         }
       }
-      Message::Sized(link, size) => self.sized(link, size),
+      Message::Sized(id, size) => self.sized(id, size),
       Message::LibraryLoaded(result) => self.library_loaded(result),
       Message::LibraryDetails(link, details, with_cover) => self.looked_closer(link, details, with_cover),
       Message::PictureLoaded(Ok((picture, protocol))) => self.pictures.loaded(picture, protocol),
@@ -612,7 +615,7 @@ mod tests {
     let offer = |app: &mut App, size: Result<(String, usize), String>| {
       app.input(Input::Paste(link.to_string()));
       assert!(screen(app, 80, 24).contains("Counting the tracks of this artist"));
-      app.message(Message::Sized(link.clone(), size));
+      app.message(Message::Sized(app.offered, size));
     };
     offer(&mut app, Err("no".into()));
     offer(&mut app, Ok(("Someone".into(), 274)));
@@ -625,10 +628,16 @@ mod tests {
     assert!(app.sources.is_empty() && app.offers.is_empty());
     app.input(Input::Paste(link.to_string()));
     press(&mut app, KeyCode::Esc);
-    app.message(Message::Sized(link.clone(), Ok(("Someone".into(), 274))));
+    let cancelled = app.offered;
+    app.message(Message::Sized(cancelled, Ok(("Someone".into(), 274))));
     assert!(app.offers.is_empty(), "it was cancelled");
-    app.input(Input::Paste(link.to_string()));
-    app.message(Message::Sized(link.clone(), Ok(("Someone".into(), 274))));
+    // the same one twice is one question
+    app.input(Input::Paste(format!("{link} {}", link.url())));
+    assert_eq!(app.offers.len(), 1);
+    app.message(Message::Sized(cancelled, Err("no".into())));
+    app.message(Message::Sized(cancelled, Ok(("Someone".into(), 274))));
+    assert!(screen(&app, 80, 24).contains("Counting the tracks of this artist"));
+    app.message(Message::Sized(app.offered, Ok(("Someone".into(), 274))));
     press(&mut app, KeyCode::Char('y'));
     assert_eq!(app.sources[0].name.as_deref(), Some("Someone"));
     assert!(screen(&app, 80, 24).contains("› Someone  artist"));
@@ -745,6 +754,11 @@ mod tests {
     let shown = screen(&app, 80, 24);
     assert!(shown.contains("━━━━────────────  1 of 4 new") && shown.contains("waiting"), "{shown}");
     assert!(shown.contains("Second – Someone"), "{shown}");
+    // one without a cover does not show that of the last one
+    app.message(Message::Sync(sync::Event::Artwork { jpeg: Some(vec![1]) }));
+    assert!(app.cover().is_some());
+    app.message(Message::Sync(sync::Event::Artwork { jpeg: None }));
+    assert!(app.cover().is_none());
     app.message(Message::Sync(sync::Event::TrackFailed { uri: "spotify:track:x".into(), error: "no".into() }));
     app.message(Message::Sync(sync::Event::Synced { link: one }));
     app.message(Message::Sync(sync::Event::Postponed { link: two.clone() }));

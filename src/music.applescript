@@ -25,10 +25,10 @@ on library()
 	return (ids & uris) as text
 end library
 
--- Returns the new track's persistent ID and where its file ended up.
+-- Returns the new track's persistent ID and where its file ended up. Without a cover, the path of that is empty.
 on addTrack({uri, audioPath, coverPath, title, artistName, albumName, albumArtist, releaseYear, trackNumber, discNumber})
 	set audioFile to POSIX file audioPath as alias
-	set cover to read (POSIX file coverPath as alias) as picture
+	if coverPath is not "" then set cover to read (POSIX file coverPath as alias) as picture
 	tell application "Music"
 		set t to add audioFile
 		try
@@ -48,7 +48,7 @@ on addTrack({uri, audioPath, coverPath, title, artistName, albumName, albumArtis
 			set year of t to releaseYear as integer
 			set track number of t to trackNumber as integer
 			set disc number of t to discNumber as integer
-			set data of artwork 1 of t to cover
+			if coverPath is not "" then set data of artwork 1 of t to cover
 			-- last: this is what makes the track count as synced
 			set comment of t to uri
 			set trackID to persistent ID of t

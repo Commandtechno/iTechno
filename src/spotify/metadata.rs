@@ -172,8 +172,34 @@ pub async fn track(session: &Session, uri: &SpotifyUri) -> Res<Track> {
   })
 }
 
-/// The album cover, as a JPEG.
-pub async fn artwork(session: &Session, track: &Track) -> Res<Vec<u8>> {
-  let id = track.cover.ok_or("no cover")?;
-  Ok(session.spclient().get_image(&id).await?.to_vec())
+/// The album cover, as a JPEG, if there is one.
+pub async fn artwork(session: &Session, track: &Track) -> Res<Option<Vec<u8>>> {
+  let Some(id) = track.cover else { return Ok(None) };
+  Ok(Some(session.spclient().get_image(&id).await?.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+  use librespot_core::SessionConfig;
+
+  use super::*;
+
+  #[tokio::test]
+  async fn a_track_without_a_cover_is_no_error() {
+    // not connected, as there is nothing to ask for
+    let session = Session::new(SessionConfig::default(), None);
+    let none = String::new;
+    let track = Track {
+      uri: none(),
+      title: none(),
+      artist: none(),
+      album: none(),
+      album_artist: none(),
+      year: 2026,
+      number: 1,
+      disc_number: 1,
+      cover: None,
+    };
+    assert_eq!(artwork(&session, &track).await.unwrap(), None);
+  }
 }

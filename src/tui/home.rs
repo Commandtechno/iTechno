@@ -77,7 +77,7 @@ impl Progress {
         state.started += 1;
         self.track = Some(format!("{title} – {artist}"));
       }
-      Event::Artwork { jpeg } => self.artwork = Some(Arc::new(jpeg)),
+      Event::Artwork { jpeg } => self.artwork = jpeg.map(Arc::new),
       Event::NoLyrics { .. } => self.without_lyrics += 1,
       Event::TrackFailed { .. } => state.failed += 1,
       Event::Synced { .. } => state.stage = Stage::Synced,
