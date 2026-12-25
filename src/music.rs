@@ -90,14 +90,14 @@ pub fn library() -> Res<HashMap<String, String>> {
   Ok(uris.iter().map(|uri| uri.to_string()).zip(ids.iter().map(|id| id.to_string())).collect())
 }
 
-/// Adds a track, returning its persistent ID and where its file ended up.
-pub fn add(track: &Track, audio: &Path, cover: &Path) -> Res<(String, String)> {
+/// Adds a track, with its cover if it has one. Returns its persistent ID and where its file ended up.
+pub fn add(track: &Track, audio: &Path, cover: Option<&Path>) -> Res<(String, String)> {
   let path = |path: &Path| path.to_str().map(str::to_owned).ok_or("path is not UTF-8");
   let added = script(&[
     "add",
     &track.uri,
     &path(audio)?,
-    &path(cover)?,
+    &cover.map_or(Ok(String::new()), path)?,
     &track.title,
     &track.artist,
     &track.album,

@@ -78,7 +78,7 @@ enum Message {
   Sync(sync::Event),
   SyncEnded(Result<(), String>),
   LookedUp(Result<(), String>),
-  Sized(Link, Result<(String, usize), String>),
+  Sized(usize, Result<(String, usize), String>),
   LibraryLoaded(Result<(spotify::Session, Library), String>),
   /// What a closer look found, and whether that was to have the cover.
   LibraryDetails(Link, Option<spotify::Details>, bool),
@@ -102,6 +102,8 @@ struct App {
   browser: Browser,
   /// Artists that may be added, if the user wants that much music.
   offers: VecDeque<Offer>,
+  /// How many there have been.
+  offered: usize,
   /// Whether what is selected is about to be removed.
   removing: bool,
   /// The outcome of the last thing that was done, and whether it is bad news.
@@ -141,6 +143,7 @@ impl App {
       input: None,
       browser: Browser::default(),
       offers: VecDeque::new(),
+      offered: 0,
       removing: false,
       notice: None,
       progress: Progress::default(),
@@ -236,8 +239,18 @@ impl App {
         self.notice = None;
         // next to the library, the main screen takes links directly
         match &mut self.input {
-          Some(links) => {
-            links.push_str(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+          Some(typed) => {
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            // a link goes next to other links, and takes the place of anything else
+            if library::is_link(&text) {
+              if typed.split_whitespace().any(|word| Link::parse(word).is_err()) {
+                typed.clear();
+              }
+              if !typed.is_empty() {
+                typed.push(' ');
+              }
+            }
+            typed.push_str(&text);
             self.browser.select_first();
           }
           None if self.setup.is_none() => self.add(&text),
@@ -278,7 +291,7 @@ impl App {
           self.fail(format!("Could not look this up on Spotify: {e}"));
         }
       }
-      Message::Sized(link, size) => self.sized(link, size),
+      Message::Sized(id, size) => self.sized(id, size),
       Message::LibraryLoaded(result) => self.library_loaded(result),
       Message::LibraryDetails(link, details, with_cover) => self.looked_closer(link, details, with_cover),
       Message::PictureLoaded(Ok((picture, protocol))) => self.pictures.loaded(picture, protocol),
@@ -613,7 +626,7 @@ mod tests {
     let offer = |app: &mut App, size: Result<(String, usize), String>| {
       app.input(Input::Paste(link.to_string()));
       assert!(screen(app, 80, 24).contains("Counting the tracks of this artist"));
-      app.message(Message::Sized(link.clone(), size));
+      app.message(Message::Sized(app.offered, size));
     };
     offer(&mut app, Err("no".into()));
     offer(&mut app, Ok(("Someone".into(), 274)));
@@ -626,10 +639,16 @@ mod tests {
     assert!(app.sources.is_empty() && app.offers.is_empty());
     app.input(Input::Paste(link.to_string()));
     press(&mut app, KeyCode::Esc);
-    app.message(Message::Sized(link.clone(), Ok(("Someone".into(), 274))));
+    let cancelled = app.offered;
+    app.message(Message::Sized(cancelled, Ok(("Someone".into(), 274))));
     assert!(app.offers.is_empty(), "it was cancelled");
-    app.input(Input::Paste(link.to_string()));
-    app.message(Message::Sized(link.clone(), Ok(("Someone".into(), 274))));
+    // the same one twice is one question
+    app.input(Input::Paste(format!("{link} {}", link.url())));
+    assert_eq!(app.offers.len(), 1);
+    app.message(Message::Sized(cancelled, Err("no".into())));
+    app.message(Message::Sized(cancelled, Ok(("Someone".into(), 274))));
+    assert!(screen(&app, 80, 24).contains("Counting the tracks of this artist"));
+    app.message(Message::Sized(app.offered, Ok(("Someone".into(), 274))));
     press(&mut app, KeyCode::Char('y'));
     assert_eq!(app.sources[0].name.as_deref(), Some("Someone"));
     assert!(screen(&app, 80, 24).contains("› Someone  artist"));
@@ -740,6 +759,76 @@ mod tests {
   }
 
   #[test]
+  fn a_pasted_link_replaces_what_was_looked_for() {
+    let mut app = library_app("a_pasted_link_replaces_what_was_looked_for");
+    let [one, two] = LINKS.split_once(' ').map(|(one, two)| [one, two]).unwrap();
+    "road trip".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+    app.input(Input::Paste(one.into()));
+    assert_eq!(app.input.as_deref(), Some(one));
+    // another one goes next to it
+    app.input(Input::Paste(format!("{two}\n")));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!((app.sources.len(), app.input.as_deref()), (2, Some("")));
+    // one that does not work makes way too
+    app.input(Input::Paste("https://spotify.link/abcdef".into()));
+    press(&mut app, KeyCode::Enter);
+    assert!(screen(&app, 80, 24).contains("Short links"));
+    app.input(Input::Paste(one.into()));
+    press(&mut app, KeyCode::Enter);
+    assert!(screen(&app, 80, 24).contains("Already on the list."));
+    // and what is no link only adds to what is there
+    app.input(Input::Paste("sunday".into()));
+    app.input(Input::Paste(" kitchen".into()));
+    assert_eq!(app.input.as_deref(), Some("sundaykitchen"));
+  }
+
+  #[tokio::test]
+  async fn a_refresh_drops_what_may_have_changed() {
+    let mut app = library_app("a_refresh_drops_what_may_have_changed");
+    app.pictures = pictures::tests::blocks();
+    let link = Link::parse("spotify:playlist:37i9dQZF1DXcBWIGoYBM51").unwrap();
+    let details = |tracks| Some(spotify::Details { tracks: Some(tracks), cover: Some(vec![1]) });
+    // loads it again, with a cover that is made from this
+    let load = |app: &mut App, from: Option<&str>| {
+      let mut library = crate::library::tests::sample();
+      let at = library.entries.iter().position(|entry| entry.link == link).unwrap();
+      library.entries[at].cover = from.map(|url| spotify::Cover::Picture(url.into()));
+      // not connected, and nothing here waits for an answer
+      let session = spotify::Session::new(librespot_core::SessionConfig::default(), None);
+      app.message(Message::LibraryLoaded(Ok((session, library))));
+    };
+    let shown = |app: &App| {
+      let screen = screen(app, 80, 24);
+      let tracks = [12, 13].into_iter().find(|tracks| screen.contains(&format!("Playlist by Robin, {tracks} tracks")));
+      (tracks, app.library_cover().is_some())
+    };
+    load(&mut app, Some("one"));
+    app.look_closer();
+    app.message(Message::LibraryDetails(link.clone(), details(12), true));
+    assert_eq!(shown(&app), (Some(12), true));
+    // the cover is the same, and how many tracks there are now is not known
+    load(&mut app, Some("one"));
+    assert_eq!(shown(&app), (None, true));
+    load(&mut app, Some("two"));
+    assert_eq!(shown(&app), (None, false));
+    // without a picture of its own, nothing says whether it is the same
+    load(&mut app, None);
+    app.look_closer();
+    app.message(Message::LibraryDetails(link.clone(), details(12), true));
+    assert_eq!(shown(&app), (Some(12), true));
+    load(&mut app, None);
+    assert_eq!(shown(&app), (None, false));
+    // an answer from before does not count, and the next one does
+    app.look_closer();
+    load(&mut app, None);
+    app.message(Message::LibraryDetails(link.clone(), details(12), true));
+    assert_eq!(shown(&app), (None, false));
+    app.look_closer();
+    app.message(Message::LibraryDetails(link.clone(), details(13), true));
+    assert_eq!(shown(&app), (Some(13), true));
+  }
+
+  #[test]
   fn says_why_there_is_no_library() {
     let mut app = app(&test_folder("says_why_there_is_no_library"), true);
     press(&mut app, KeyCode::Char('a'));
@@ -777,6 +866,11 @@ mod tests {
     let shown = screen(&app, 80, 24);
     assert!(shown.contains("━━━━────────────  1 of 4 new") && shown.contains("waiting"), "{shown}");
     assert!(shown.contains("Second – Someone"), "{shown}");
+    // one without a cover does not show that of the last one
+    app.message(Message::Sync(sync::Event::Artwork { jpeg: Some(vec![1]) }));
+    assert!(app.cover().is_some());
+    app.message(Message::Sync(sync::Event::Artwork { jpeg: None }));
+    assert!(app.cover().is_none());
     app.message(Message::Sync(sync::Event::TrackFailed { uri: "spotify:track:x".into(), error: "no".into() }));
     app.message(Message::Sync(sync::Event::Synced { link: one }));
     app.message(Message::Sync(sync::Event::Postponed { link: two.clone() }));

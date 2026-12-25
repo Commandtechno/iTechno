@@ -9,6 +9,8 @@ use crate::link::{Kind, Link};
 use crate::{sources, sync};
 
 pub struct Offer {
+  /// Tells it from an earlier offer of the same artist that was cancelled.
+  pub id: usize,
   link: Link,
   /// The name and how many tracks that is, once known.
   size: Option<(String, usize)>,
@@ -26,14 +28,16 @@ impl App {
     if self.offers.iter().any(|offer| offer.link == link) {
       return;
     }
-    self.offers.push_back(Offer { link: link.clone(), size: None });
-    let (data, wanted) = (self.paths.data.clone(), link.clone());
-    self.spawn(async move { sync::size(&data, &wanted).await }, |size| Message::Sized(link, size));
+    self.offered += 1;
+    let id = self.offered;
+    self.offers.push_back(Offer { id, link: link.clone(), size: None });
+    let data = self.paths.data.clone();
+    self.spawn(async move { sync::size(&data, &link).await }, move |size| Message::Sized(id, size));
   }
 
-  pub fn sized(&mut self, link: Link, size: Result<(String, usize), String>) {
+  pub fn sized(&mut self, id: usize, size: Result<(String, usize), String>) {
     // unless it was cancelled
-    let Some(at) = self.offers.iter().position(|offer| offer.link == link) else { return };
+    let Some(at) = self.offers.iter().position(|offer| offer.id == id) else { return };
     match size {
       Ok(size) => self.offers[at].size = Some(size),
       Err(e) => {
