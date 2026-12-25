@@ -43,7 +43,7 @@ impl Step {
       Step::Color => "Pick a color",
       Step::Spotify => "Log in to Spotify",
       Step::Music => "Let itechno use Music",
-      Step::Playlist => "Add a playlist",
+      Step::Playlist => "Add something to sync",
       Step::Hourly => "Sync every hour",
       Step::Ipod => "Set up the iPod",
     }
@@ -75,7 +75,7 @@ impl App {
       Step::Color => self.settings.color.is_some(),
       Step::Spotify => self.logged_in,
       Step::Music => self.music == Permission::Granted,
-      Step::Playlist => !self.playlists.is_empty(),
+      Step::Playlist => !self.sources.is_empty(),
       Step::Hourly => self.job,
       Step::Ipod => self.settings.ipod,
     }
@@ -83,6 +83,7 @@ impl App {
 
   fn leave_step(&mut self) {
     self.input = None;
+    self.offers.clear();
     self.warned = false;
     // stops showing up in Spotify's device picker
     if let Some(login) = self.login.take() {
@@ -116,6 +117,9 @@ impl App {
 
   pub fn setup_key(&mut self, key: KeyEvent) {
     let Some(step) = self.setup else { return };
+    if step == Step::Playlist && self.offer_key(key) {
+      return;
+    }
     match (key.code, step) {
       (KeyCode::Esc, _) => self.close_setup(),
       (KeyCode::Tab, _) => self.next_step(step),
@@ -175,7 +179,7 @@ impl App {
         let links = self.input.clone().unwrap_or_default();
         self.add(&links);
       }
-      Step::Playlist if self.playlists.is_empty() => (),
+      Step::Playlist if self.sources.is_empty() => (),
       Step::Hourly if !self.job => self.install_job(),
       Step::Ipod if !self.warned => self.warned = true,
       Step::Ipod => {
@@ -224,7 +228,11 @@ impl App {
       }
     }
     keys.push(("esc", "close"));
-    if step != Step::Playlist {
+    let offer = self.offer_text();
+    if let Some((_, answers)) = &offer {
+      keys = answers.to_vec();
+    }
+    if step != Step::Playlist && offer.is_none() {
       keys.push(("q", "quit"));
     }
     let at = Line::raw(format!("{} of {}", step as usize + 1, Step::ALL.len())).dim();
@@ -277,7 +285,7 @@ impl App {
         faint("Needs Spotify Premium. You only do this once."),
       ],
       Step::Music => vec![
-        Line::raw("Your playlists end up in the Music app. macOS wants you to allow that."),
+        Line::raw("What you sync ends up in the Music app. macOS wants you to allow that."),
         gap(),
         match self.music {
           _ if self.asking => busy("Answer the question from macOS"),
@@ -296,7 +304,7 @@ impl App {
         faint("The hourly sync runs without a terminal, so macOS asks again the first time it runs."),
       ],
       Step::Hourly => vec![
-        Line::raw("Your Mac can sync your playlists every hour in the background, also while this is closed."),
+        Line::raw("Your Mac can sync everything you added every hour in the background, also while this is closed."),
         gap(),
         match (self.installing, self.job) {
           (true, _) => busy("Turning it on"),
@@ -324,11 +332,11 @@ impl App {
           Line::raw("2  In Finder, pick the iPod in the sidebar."),
           gap(),
           Line::raw("3  Open the Music tab and tick “Sync music onto …”."),
-          Line::raw("   Then choose your playlists."),
+          Line::raw("   Then choose your playlists, artists and albums."),
           gap(),
           Line::raw("4  Click Apply. The first time, this erases its music."),
           gap(),
-          faint("Playlists show up there after itechno has synced them."),
+          faint("Your music shows up there after itechno has synced it."),
         ]
       }
       Step::Color | Step::Playlist => vec![],
@@ -345,11 +353,14 @@ impl App {
       Constraint::Min(0),
     ])
     .areas(area);
-    let how = "In Spotify, open a playlist, choose Share, then Copy link to playlist. Paste it here.";
+    let how = "In Spotify, open a playlist, album, track or artist, choose Share, then Copy link. Paste it here.";
     frame.render_widget(Paragraph::new(how).wrap(Wrap { trim: true }), text);
     self.draw_input(frame, field);
-    let names = self.playlists.iter().rev().map(|playlist| {
-      let name = playlist.name.clone().unwrap_or_else(|| playlist.to_string().replace("https://open.spotify.com/", ""));
+    if let Some((text, _)) = self.offer_text() {
+      return frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), list);
+    }
+    let names = self.sources.iter().rev().map(|source| {
+      let name = source.name.clone().unwrap_or_else(|| source.to_string().replace("https://open.spotify.com/", ""));
       Line::raw(format!("✓ {name}"))
     });
     frame.render_widget(Paragraph::new(Text::from_iter(names)), list);

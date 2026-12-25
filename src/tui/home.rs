@@ -1,9 +1,8 @@
-//! The main screen: the playlists, and what can be done with them.
+//! The main screen: what is being synced, and what can be done with it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use librespot_core::SpotifyUri;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -14,17 +13,17 @@ use ratatui_image::Image;
 
 use super::App;
 use super::pictures::Picture;
-use crate::playlists::{self, Playlist};
-use crate::sync::Event;
+use crate::link::{Kind, Link};
+use crate::sources::{self, Source};
+use crate::sync::{self, Event};
 
 /// How far the running sync is, or the last one got.
 #[derive(Default)]
 pub struct Progress {
   pub running: bool,
-  /// By URI.
-  playlists: HashMap<String, State>,
-  /// The URI of the playlist being synced.
-  current: String,
+  states: HashMap<Link, State>,
+  /// What is being synced.
+  current: Option<Link>,
   /// The track being downloaded.
   track: Option<String>,
   /// Its cover.
@@ -49,47 +48,62 @@ enum Stage {
   Syncing,
   Synced,
   Failed(String),
+  Postponed,
 }
 
 impl Progress {
-  pub fn start(playlists: &[SpotifyUri]) -> Progress {
-    let playlists = playlists.iter().map(|uri| (uri.to_string(), State::default())).collect();
-    Progress { running: true, playlists, ..Progress::default() }
+  pub fn start(links: &[Link]) -> Progress {
+    let states = links.iter().map(|link| (link.clone(), State::default())).collect();
+    Progress { running: true, states, ..Progress::default() }
   }
 
   pub fn update(&mut self, event: Event) {
-    if let Event::Playlist { uri, .. } | Event::PlaylistSynced { uri } | Event::PlaylistFailed { uri, .. } = &event {
-      self.current = uri.clone();
+    if let Event::Started { link, .. }
+    | Event::Synced { link }
+    | Event::Failed { link, .. }
+    | Event::Postponed { link } = &event
+    {
+      self.current = Some(link.clone());
       self.track = None;
       self.artwork = None;
     }
-    let state = self.playlists.entry(self.current.clone()).or_default();
+    let Some(current) = &self.current else { return };
+    let state = self.states.entry(current.clone()).or_default();
     match event {
-      Event::Playlist { tracks, missing, .. } => {
+      Event::Started { tracks, missing, .. } => {
         *state = State { stage: Stage::Syncing, tracks, missing, ..State::default() };
       }
       Event::Track { artist, title } => {
         state.started += 1;
         self.track = Some(format!("{title} – {artist}"));
       }
-      Event::Artwork { jpeg } => self.artwork = Some(Arc::new(jpeg)),
+      Event::Artwork { jpeg } => self.artwork = jpeg.map(Arc::new),
       Event::NoLyrics { .. } => self.without_lyrics += 1,
       Event::TrackFailed { .. } => state.failed += 1,
-      Event::PlaylistSynced { .. } => state.stage = Stage::Synced,
-      Event::PlaylistFailed { error, .. } => state.stage = Stage::Failed(error),
+      Event::Synced { .. } => state.stage = Stage::Synced,
+      Event::Failed { error, .. } => state.stage = Stage::Failed(error),
+      Event::Postponed { .. } => state.stage = Stage::Postponed,
     }
+  }
+
+  /// Whether something waits for the next sync.
+  pub fn postponed(&self) -> bool {
+    self.states.values().any(|state| matches!(state.stage, Stage::Postponed))
   }
 
   pub fn end(&mut self) {
     self.running = false;
     self.track = None;
     self.artwork = None;
-    self.playlists.retain(|_, state| !matches!(state.stage, Stage::Waiting | Stage::Syncing));
+    self.states.retain(|_, state| !matches!(state.stage, Stage::Waiting | Stage::Syncing));
   }
 }
 
 impl App {
   pub fn home_key(&mut self, key: KeyEvent) {
+    if self.offer_key(key) {
+      return;
+    }
     if self.input.is_some() {
       match key.code {
         KeyCode::Esc => self.input = None,
@@ -112,10 +126,10 @@ impl App {
     match key.code {
       KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
       KeyCode::Down | KeyCode::Char('j') => {
-        self.selected = (self.selected + 1).min(self.playlists.len().saturating_sub(1));
+        self.selected = (self.selected + 1).min(self.sources.len().saturating_sub(1));
       }
       KeyCode::Char('a') => self.input = Some(String::new()),
-      KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => self.removing = !self.playlists.is_empty(),
+      KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => self.removing = !self.sources.is_empty(),
       KeyCode::Char('s') => self.sync(),
       KeyCode::Char('g') => self.open_setup(),
       KeyCode::Char('q') => self.quit = true,
@@ -124,22 +138,25 @@ impl App {
   }
 
   fn remove(&mut self) {
-    let Some(playlist) = self.playlists.get(self.selected) else { return };
-    let removed = playlists::remove(&self.paths.data, &playlist.uri).map(|_| ()).map_err(|e| e.to_string());
+    let Some(source) = self.sources.get(self.selected) else { return };
+    let removed = sources::remove(&self.paths.data, &source.link).map(|_| ()).map_err(|e| e.to_string());
     self.refresh();
     self.tell(removed, "Removed. Music keeps what it has of it.");
   }
 
-  /// The cover of what is being downloaded, or else of the selected playlist.
+  /// The cover of what is being downloaded, or else of what is selected.
   pub fn cover(&self) -> Option<Picture> {
     if let Some(artwork) = &self.progress.artwork {
       return Some(Picture::Artwork(artwork.clone()));
     }
-    playlists::cover(&self.paths.data, &self.playlists.get(self.selected)?.uri).map(Picture::Cover)
+    sources::cover(&self.paths.data, &self.sources.get(self.selected)?.link).map(Picture::Cover)
   }
 
   pub fn draw_home(&self, frame: &mut Frame) {
-    let keys: &[(&str, &str)] = if self.input.is_some() {
+    let offer = self.offer_text();
+    let keys: &[(&str, &str)] = if let Some((_, keys)) = &offer {
+      keys
+    } else if self.input.is_some() {
       &[("enter", "add"), ("esc", "cancel")]
     } else if self.removing {
       &[("y", "remove"), ("any other key", "keep")]
@@ -152,8 +169,8 @@ impl App {
       (_, false) => "○ hourly sync off".into(),
     };
     let hourly = if self.job { Line::raw(hourly) } else { Line::raw(hourly).dim() };
-    let mut content = self.draw_page(frame, "", hourly, keys, self.playlists.len() as u16 + 13);
-    // next to the list, which keeps its width when the selected playlist happens to have no cover
+    let mut content = self.draw_page(frame, "", hourly, keys, self.sources.len() as u16 + 13);
+    // next to the list, which keeps its width when what is selected happens to have no cover
     let covers = self.pictures.on() && (self.covers || self.progress.running);
     if covers && content.width >= 70 && content.height >= 12 {
       let [left, _, right] =
@@ -170,29 +187,32 @@ impl App {
       Constraint::Length(roomy),
       Constraint::Length(roomy),
       Constraint::Length(roomy),
-      Constraint::Max(self.playlists.len().max(2) as u16),
+      Constraint::Max(self.sources.len().max(2) as u16),
       Constraint::Length(roomy),
       Constraint::Min(2),
     ])
     .areas(content);
-    let count = match self.playlists.len() {
+    let count = match self.sources.len() {
       0 => String::new(),
       count => format!("  {count}"),
     };
-    frame.render_widget(Line::from(vec![Span::raw("Playlists").bold(), Span::raw(count).dim()]), title);
-    if self.playlists.is_empty() {
-      let text = ["Nothing to sync yet.", "Paste a link to a Spotify playlist here to add it."];
+    frame.render_widget(Line::from(vec![Span::raw("Your music").bold(), Span::raw(count).dim()]), title);
+    if self.sources.is_empty() {
+      let text = ["Nothing to sync yet.", "Paste a Spotify link here: a playlist, album, track or artist."];
       frame.render_widget(Paragraph::new(text.map(|line| Line::raw(line).dim()).to_vec()), list);
     }
     // keeps the selected one in view
     let above = (self.selected + 1).saturating_sub(usize::from(list.height));
-    for (row, (at, playlist)) in list.rows().zip(self.playlists.iter().enumerate().skip(above)) {
-      self.draw_playlist(frame, row, playlist, at == self.selected);
+    for (row, (at, source)) in list.rows().zip(self.sources.iter().enumerate().skip(above)) {
+      self.draw_source(frame, row, source, at == self.selected);
     }
-    self.draw_detail(frame, detail);
+    match offer {
+      Some((text, _)) => frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), detail),
+      None => self.draw_detail(frame, detail),
+    }
   }
 
-  fn draw_playlist(&self, frame: &mut Frame, row: Rect, playlist: &Playlist, selected: bool) {
+  fn draw_source(&self, frame: &mut Frame, row: Rect, source: &Source, selected: bool) {
     let filled = self.theme.filled(self.color());
     let (style, bar) = match selected {
       true => (filled, Style::new()),
@@ -201,13 +221,14 @@ impl App {
     frame.buffer_mut().set_style(row, style);
     // dimmed text on the accent would be hard to read
     let faint = if selected { Style::new() } else { Style::new().dim() };
-    let status = match self.progress.playlists.get(&playlist.uri.to_string()) {
+    let status = match self.progress.states.get(&source.link) {
       None => Line::raw(""),
       Some(State { stage: Stage::Waiting, .. }) => Line::styled("waiting", faint),
       Some(State { stage: Stage::Failed(_), .. }) => Line::raw("not synced !"),
+      Some(State { stage: Stage::Postponed, .. }) => Line::styled("next sync", faint),
       Some(State { stage: Stage::Syncing, missing, started, .. }) => {
         const BAR: usize = 16;
-        // a track that failed is tried again if it is on the playlist twice
+        // a track that failed is tried again if it is on a playlist twice
         let done = started.saturating_sub(1).min(*missing);
         let full = (done * BAR).checked_div(*missing).unwrap_or(BAR);
         Line::from(vec![
@@ -216,14 +237,20 @@ impl App {
           Span::raw(format!("  {done} of {missing} new")),
         ])
       }
-      Some(State { stage: Stage::Synced, tracks, failed: 0, .. }) => Line::styled(format!("{tracks} tracks ✓"), faint),
+      Some(State { stage: Stage::Synced, tracks, failed: 0, .. }) => {
+        Line::styled(format!("{} ✓", sync::count(*tracks)), faint)
+      }
       Some(State { stage: Stage::Synced, tracks, failed, .. }) => {
-        Line::raw(format!("{} of {tracks} tracks !", tracks.saturating_sub(*failed)))
+        Line::raw(format!("{} of {} !", tracks.saturating_sub(*failed), sync::count(*tracks)))
       }
     };
-    let name = match &playlist.name {
+    let name = match &source.name {
       Some(name) => Span::raw(name.as_str()),
-      None => Span::styled(playlist.to_string().replace("https://open.spotify.com/", ""), faint),
+      None => Span::styled(source.to_string().replace("https://open.spotify.com/", ""), faint),
+    };
+    let kind = match source.link.kind {
+      Kind::Album | Kind::Track | Kind::Artist if source.name.is_some() => format!("  {}", source.link.kind.name()),
+      _ => String::new(),
     };
     let mark = if selected { "› " } else { "  " };
     let [left, _, right, _] = Layout::horizontal([
@@ -233,21 +260,29 @@ impl App {
       Constraint::Length(1),
     ])
     .areas(row);
-    frame.render_widget(Line::from(vec![Span::raw(mark), if selected { name.bold() } else { name }]), left);
+    // of a long name, the end goes missing and not what this is
+    let [name_area, kind_area] = Layout::horizontal([Constraint::Fill(1), Constraint::Length(kind.len() as u16)])
+      .areas(Rect { width: left.width.min((2 + name.width() + kind.len()) as u16), ..left });
+    frame.render_widget(Line::from(vec![Span::raw(mark), if selected { name.bold() } else { name }]), name_area);
+    frame.render_widget(Span::styled(kind, faint), kind_area);
     frame.render_widget(status, right);
   }
 
   /// Below the list: a question, or what is going on.
   fn draw_detail(&self, frame: &mut Frame, area: Rect) {
-    let selected = self.playlists.get(self.selected);
+    let selected = self.sources.get(self.selected);
     if self.input.is_some() {
       let [label, field] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(area);
-      frame.render_widget(Line::raw("Link to a Spotify playlist").dim(), label);
+      frame.render_widget(Line::raw("Link to a playlist, album, track or artist on Spotify").dim(), label);
       return self.draw_input(frame, field);
     }
     let text = if self.removing {
-      let name = selected.and_then(|playlist| playlist.name.as_deref()).unwrap_or("this playlist");
-      vec![Line::raw(format!("Stop syncing {name}?")).bold(), Line::raw("Music keeps the playlist and its tracks.").dim()]
+      let name = selected.and_then(|source| source.name.as_deref()).unwrap_or("this");
+      let keeps = match selected.is_some_and(|source| source.link.kind.is_list()) {
+        true => "Music keeps the playlist and its tracks.",
+        false => "Music keeps the tracks.",
+      };
+      vec![Line::raw(format!("Stop syncing {name}?")).bold(), Line::raw(keeps).dim()]
     } else if self.progress.running {
       let track = self.progress.track.as_deref().unwrap_or("Looking for changes");
       let mut text = vec![Line::raw(format!("{} {track}", self.spinner()))];
@@ -258,11 +293,16 @@ impl App {
       }
       text
     } else {
-      let state = selected.and_then(|playlist| self.progress.playlists.get(&playlist.uri.to_string()));
+      let state = selected.and_then(|source| self.progress.states.get(&source.link));
       match state {
         Some(State { stage: Stage::Failed(error), .. }) => vec![Line::raw(error.as_str())],
+        Some(State { stage: Stage::Postponed, .. }) => {
+          vec![Line::raw("Spotify was asked too much, so this waits for the next sync.").dim()]
+        }
         _ if self.progress.without_lyrics > 0 => {
-          vec![Line::raw(format!("The lyrics of {} tracks could not be looked up.", self.progress.without_lyrics)).dim()]
+          vec![
+            Line::raw(format!("The lyrics of {} tracks could not be looked up.", self.progress.without_lyrics)).dim(),
+          ]
         }
         _ => vec![],
       }

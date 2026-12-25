@@ -1,4 +1,4 @@
-//! The hourly background job, which launchd runs. It syncs whatever playlists are on the list by then.
+//! The hourly background job, which launchd runs. It syncs whatever is on the list by then.
 
 use std::fs;
 use std::io::ErrorKind;

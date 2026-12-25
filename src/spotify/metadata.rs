@@ -1,17 +1,27 @@
+use std::collections::HashSet;
+
 use librespot_core::{FileId, Session, SpotifyUri};
-use librespot_metadata::{Artist, Metadata};
+use librespot_metadata::image::Images;
+use librespot_metadata::{Album, Artist, Metadata, Playlist};
 
+use super::batch::batch;
+use super::collection;
+use super::recordings::Release;
 use crate::Res;
+use crate::link::{Kind, Link};
 
-pub struct Playlist {
+/// What a link leads to.
+pub struct Contents {
   pub name: String,
   pub tracks: Vec<SpotifyUri>,
-  pub cover: PlaylistCover,
+  pub cover: Cover,
+  /// What the tracks are on, if this is an artist.
+  pub releases: Vec<Release>,
 }
 
-/// What the cover of a playlist is made from. While this stays the same, so does the cover.
+/// What a cover is made from. While this stays the same, so does the cover.
 #[derive(Clone, Hash)]
-pub enum PlaylistCover {
+pub enum Cover {
   /// The address of a picture.
   Picture(String),
   /// Without a picture of its own, the covers of the first few albums on it.
@@ -30,30 +40,93 @@ pub struct Track {
   cover: Option<FileId>,
 }
 
+pub async fn contents(session: &Session, link: &Link) -> Res<Contents> {
+  match link.kind {
+    Kind::Playlist => playlist(session, &link.uri()?).await,
+    Kind::LikedSongs => liked_songs(session).await,
+    Kind::Album => {
+      let album = Album::get(session, &link.uri()?).await?;
+      let tracks: Vec<_> = album.tracks().cloned().collect();
+      let cover = picture(&album.covers, &tracks);
+      Ok(Contents { name: by(&album.name, &album.artists), tracks, cover, releases: vec![] })
+    }
+    Kind::Track => {
+      let uri = link.uri()?;
+      let track = librespot_metadata::Track::get(session, &uri).await?;
+      let cover = picture(&track.album.covers, &[]);
+      Ok(Contents { name: by(&track.name, &track.artists), tracks: vec![uri], cover, releases: vec![] })
+    }
+    Kind::Artist => artist(session, &link.uri()?).await,
+  }
+}
+
 /// A playlist and the tracks on it, without anything else that can be on one, such as podcast episodes.
-pub async fn playlist(session: &Session, uri: &SpotifyUri) -> Res<Playlist> {
-  let playlist = librespot_metadata::Playlist::get(session, uri).await?;
+async fn playlist(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
+  let playlist = Playlist::get(session, uri).await?;
   let tracks: Vec<_> = playlist.tracks().filter(|track| matches!(track, SpotifyUri::Track { .. })).cloned().collect();
   let attributes = &playlist.attributes;
   let cover = if let Some(picture) = attributes.picture_sizes.first() {
-    PlaylistCover::Picture(picture.url.clone())
+    Cover::Picture(picture.url.clone())
   } else if !attributes.picture.is_empty() {
-    PlaylistCover::Picture(image_url(FileId::from_raw(&attributes.picture)))
+    Cover::Picture(image_url(FileId::from_raw(&attributes.picture)))
   } else {
-    PlaylistCover::Tracks(tracks.iter().take(20).cloned().collect())
+    Cover::Tracks(tracks.iter().take(20).cloned().collect())
   };
-  Ok(Playlist { name: playlist.name().to_owned(), tracks, cover })
+  Ok(Contents { name: playlist.name().to_owned(), tracks, cover, releases: vec![] })
+}
+
+/// The last one liked is the first, as in Spotify.
+async fn liked_songs(session: &Session) -> Res<Contents> {
+  let mut saved = collection::saved(session, "collection").await?;
+  saved.retain(|saved| saved.uri.starts_with("spotify:track:"));
+  saved.sort_by_key(|saved| std::cmp::Reverse(saved.at));
+  let tracks = saved.iter().map(|saved| SpotifyUri::from_uri(&saved.uri)).collect::<Result<_, _>>()?;
+  let cover = Cover::Picture("https://misc.scdn.co/liked-songs/liked-songs-300.jpg".into());
+  Ok(Contents { name: "Liked Songs".into(), tracks, cover, releases: vec![] })
+}
+
+/// An artist's own albums, singles and EPs. Compilations and releases of others are left out.
+async fn artist(session: &Session, uri: &SpotifyUri) -> Res<Contents> {
+  let artist = Artist::get(session, uri).await?;
+  let releases: Vec<SpotifyUri> = artist.albums_current().chain(artist.singles_current()).cloned().collect();
+  let albums: Vec<Album> = batch(session, &releases).await?.into_iter().flatten().collect();
+  let mut seen = HashSet::new();
+  let tracks: Vec<_> = albums.iter().flat_map(Album::tracks).filter(|track| seen.insert(*track)).cloned().collect();
+  let portraits = if artist.portraits.is_empty() { &artist.portrait_group } else { &artist.portraits };
+  let cover = picture(portraits, &tracks);
+  let releases = albums.iter().map(Release::new).collect::<Res<_>>()?;
+  Ok(Contents { name: artist.name, tracks, cover, releases })
+}
+
+/// The name of a release or track with its main artist, as names alone say little in a list.
+fn by(name: &str, artists: &[Artist]) -> String {
+  artists.first().map_or(name.to_owned(), |artist| format!("{name} – {}", artist.name))
+}
+
+fn names(artists: &[Artist]) -> String {
+  artists.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+fn largest(images: &Images) -> Option<FileId> {
+  images.iter().max_by_key(|image| image.width).map(|image| image.id)
+}
+
+fn picture(images: &Images, tracks: &[SpotifyUri]) -> Cover {
+  match largest(images) {
+    Some(image) => Cover::Picture(image_url(image)),
+    None => Cover::Tracks(tracks.iter().take(20).cloned().collect()),
+  }
 }
 
 fn image_url(id: FileId) -> String {
   format!("https://i.scdn.co/image/{id}")
 }
 
-/// The cover of a playlist, as a JPEG. Spotify's own apps too put four albums on it, or one if there are fewer.
-pub async fn playlist_cover(session: &Session, cover: &PlaylistCover) -> Res<Vec<u8>> {
+/// The cover as a JPEG. Spotify's own apps too put four albums on that of a playlist, or one if there are fewer.
+pub async fn cover(session: &Session, cover: &Cover) -> Res<Vec<u8>> {
   let url = match cover {
-    PlaylistCover::Picture(url) => url.clone(),
-    PlaylistCover::Tracks(tracks) => {
+    Cover::Picture(url) => url.clone(),
+    Cover::Tracks(tracks) => {
       let mut covers = Vec::new();
       for uri in tracks {
         covers.extend(track(session, uri).await?.cover.filter(|cover| !covers.contains(cover)));
@@ -73,7 +146,6 @@ pub async fn playlist_cover(session: &Session, cover: &PlaylistCover) -> Res<Vec
 
 pub async fn track(session: &Session, uri: &SpotifyUri) -> Res<Track> {
   let track = librespot_metadata::Track::get(session, uri).await?;
-  let names = |artists: &[Artist]| artists.iter().map(|artist| artist.name.as_str()).collect::<Vec<_>>().join(", ");
   Ok(Track {
     uri: uri.to_uri()?,
     artist: names(&track.artists),
@@ -81,14 +153,40 @@ pub async fn track(session: &Session, uri: &SpotifyUri) -> Res<Track> {
     year: track.album.date.as_utc().year(),
     number: track.number,
     disc_number: track.disc_number,
-    cover: track.album.covers.iter().max_by_key(|image| image.width).map(|image| image.id),
+    cover: largest(&track.album.covers),
     title: track.name,
     album: track.album.name,
   })
 }
 
-/// The album cover, as a JPEG.
-pub async fn cover(session: &Session, track: &Track) -> Res<Vec<u8>> {
-  let id = track.cover.ok_or("no cover")?;
-  Ok(session.spclient().get_image(&id).await?.to_vec())
+/// The album cover, as a JPEG, if there is one.
+pub async fn artwork(session: &Session, track: &Track) -> Res<Option<Vec<u8>>> {
+  let Some(id) = track.cover else { return Ok(None) };
+  Ok(Some(session.spclient().get_image(&id).await?.to_vec()))
+}
+
+#[cfg(test)]
+mod tests {
+  use librespot_core::SessionConfig;
+
+  use super::*;
+
+  #[tokio::test]
+  async fn a_track_without_a_cover_is_no_error() {
+    // not connected, as there is nothing to ask for
+    let session = Session::new(SessionConfig::default(), None);
+    let none = String::new;
+    let track = Track {
+      uri: none(),
+      title: none(),
+      artist: none(),
+      album: none(),
+      album_artist: none(),
+      year: 2026,
+      number: 1,
+      disc_number: 1,
+      cover: None,
+    };
+    assert_eq!(artwork(&session, &track).await.unwrap(), None);
+  }
 }

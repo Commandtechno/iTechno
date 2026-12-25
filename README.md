@@ -1,50 +1,59 @@
 # iTechno
 
-Keeps Spotify playlists in the Mac's Music library, in the background. Finder syncs that library to an iPod.
+Keeps your Spotify music in the Mac's Music library, in the background: playlists, Liked Songs, albums, tracks and
+artists. Finder syncs that library to an iPod.
 One Rust program; needs macOS, `cargo` and Spotify Premium.
 
 ```
 cargo install --locked --path .        # --locked matters: librespot does not build with the newest dependencies
-itechno                                # the interface: setup the first time, then your playlists
+itechno                                # the interface: setup the first time, then what you sync
 ```
 
-The setup goes through the Spotify login, the permission to use Music, a first playlist, the optional hourly sync and
+The setup goes through the Spotify login, the permission to use Music, something to sync, the optional hourly sync and
 the iPod, and lets you pick one of the colors of the 2012 iPod nano. Skip what you like. After that: `a` or pasting a
-link adds a playlist, `x` removes one, `s` syncs and `q` quits, which also ends a sync that runs in the interface. `g`
+link adds something, `x` removes it, `s` syncs and `q` quits, which also ends a sync that runs in the interface. `g`
 opens the setup again, to change the color or turn the hourly sync on or off. Its steps are numbered, and `1` to `6` go
-straight to one. Next to the list is the cover of the selected playlist, or of the track being downloaded: a picture in
+straight to one. Next to the list is the cover of what is selected, or of the track being downloaded: a picture in
 terminals that can show one, like Ghostty, kitty and iTerm2, and colored blocks in most others.
 
 The same without the interface, for scripts and the hourly sync itself:
 
 ```
-itechno add PLAYLIST_LINK...           # choose what to sync; also: itechno remove PLAYLIST_LINK..., itechno list
-itechno sync                           # sync all added playlists now; or only some: itechno sync PLAYLIST_LINK...
-itechno install                        # optional: sync them every hour too, in the background
-itechno uninstall                      # stop that; the playlists stay added
+itechno add LINK...                    # choose what to sync; also: itechno remove LINK..., itechno list
+itechno sync                           # sync all of it now; or only some: itechno sync LINK...
+itechno install                        # optional: sync it every hour too, in the background
+itechno uninstall                      # stop that; what was added stays
 ```
 
+- **Links**: from Share in Spotify, or `spotify:` addresses. Liked Songs are `https://open.spotify.com/collection/tracks`.
+  Podcasts and audiobooks do not work.
 - **Login**: the setup, or else the first `sync` or `install`, shows up as the device "iTechno" in Spotify's device
   picker (same network). Select it once.
 - **Permission**: macOS asks to let your terminal control Music, and itechno itself once the hourly sync runs. It can
   ask again after a rebuild.
-- **What it does**: downloads missing tracks as 256k AAC with tags, artwork and lyrics, and makes each Music playlist
-  match the Spotify one. Tracks taken off a playlist stay in the library, and so does a playlist after `remove`.
-- **Hourly sync**: always syncs the playlists added by then, so `add` and `remove` need no new `install`. Only one sync
+- **What it does**: downloads missing tracks as 256k AAC with tags, artwork and lyrics, and makes a Music playlist
+  match each Spotify one and Liked Songs. Albums, tracks and artists get none: Music already groups them. Whatever is
+  taken off a playlist or removed with `remove` stays in the library, and what several things share is downloaded once.
+- **Artists**: their albums, singles and EPs, and new ones as they come out. Compilations and releases of others are left
+  out. A recording that is on several of these, going by its ISRC, comes once: from the album, else from the EP, else
+  from the single, and from the earlier release of two alike. One that was synced from a single stays when the album
+  comes out. itechno says how many tracks that is before it adds them. Albums and tracks that you add yourself are
+  always complete.
+- **Hourly sync**: always syncs what was added by then, so `add` and `remove` need no new `install`. Only one sync
   runs at a time: one that starts during another stops right away, and leaves its work to the next.
 - **Lyrics**: plain text from Spotify, in the file itself, where Music and iPods show them. A track without any, or
   whose lyrics cannot be looked up, is added without. Only new downloads get them.
 - **No database**: a track's comment (`spotify:track:ID`) and a playlist's description (`spotify:playlist:ID`) in Music
-  record what is synced. Editing them makes itechno sync the item again. The playlists to sync are lines in a text file,
-  `playlists.txt`, which can be edited too.
+  record what is synced. Editing them makes itechno sync the item again. What to sync are links in a text file, one a
+  line, which can be edited too: `playlists.txt`, named so from when there were only playlists.
 - **Speed**: Spotify allows about 25 tracks at once, then about 120 an hour. An interrupted sync picks up where it was.
 - **Log**: `~/Library/Logs/iTechno.log`. The login, the list, the covers and the interface's settings are in
   `~/Library/Application Support/iTechno`.
 
 ## iPod
 
-Plug it in, select it in Finder, and under Music choose the playlists to sync. The setup leads through this, but only
-Finder ever syncs the iPod.
+Plug it in, select it in Finder, and under Music choose the playlists, artists and albums to sync. The setup leads
+through this, but only Finder ever syncs the iPod.
 **The first time, Finder erases the music already on an iPod that was not synced with this Mac's library.**
 
 Version 1, which wrote to the iPod directly, is on the `main` branch.

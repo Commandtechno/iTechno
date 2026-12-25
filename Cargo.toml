@@ -9,6 +9,8 @@ description = "Keeps Spotify playlists in the Mac's Music library"
 # as ratatui has it, with input that can be awaited
 crossterm = { version = "0.29", features = ["event-stream"] }
 futures-util = "0.3"
+# as librespot has them, for a request that it has no code for
+http = "1"
 # Spotify has its pictures as JPEG, macOS those of iPods as PNG
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 librespot-audio = "0.8.0"
@@ -16,7 +18,9 @@ librespot-core = "0.8.0"
 # Bonjour instead of the default libmdns, which does not get along with the system mDNSResponder
 librespot-discovery = { version = "0.8.0", default-features = false, features = ["native-tls", "with-dns-sd"] }
 librespot-metadata = "0.8.0"
+librespot-protocol = "0.8.0"
 mp4ameta = "0.13"
+protobuf = "3.7"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 # without the library chafa, which would have to be installed
 ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }

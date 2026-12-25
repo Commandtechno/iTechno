@@ -1,48 +1,52 @@
 //! The command line, which is also what the background job runs.
 
-use std::io::IsTerminal;
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
-use librespot_core::SpotifyUri;
-
+use crate::link::{Kind, Link};
 use crate::paths::Paths;
 use crate::sync::Event;
-use crate::{Res, job, playlists, spotify, sync};
+use crate::{Res, job, sources, spotify, sync};
 
-const USAGE: &str = "Usage: itechno                           open the interface, in a terminal
-       itechno add PLAYLIST_LINK...      add Spotify playlists to the ones to sync
-       itechno remove PLAYLIST_LINK...   stop syncing these; Music keeps what it has of them
-       itechno list                      show the added playlists
-       itechno sync                      sync all added playlists to the Music library now
-       itechno sync PLAYLIST_LINK...     ... or only these, added or not
-       itechno install                   sync all added playlists every hour, in the background
-       itechno uninstall                 stop the hourly sync; the playlists stay added";
-const NO_PLAYLISTS: &str = "No playlists yet. Add one with: itechno add PLAYLIST_LINK";
+const USAGE: &str = "Usage: itechno                  open the interface, in a terminal
+       itechno add LINK...      add something to sync, by its link on Spotify
+       itechno remove LINK...   stop syncing it; Music keeps what it has of it
+       itechno list             show what was added
+       itechno sync             sync all of that to the Music library now
+       itechno sync LINK...     ... or only these, added or not
+       itechno install          sync all of it every hour, in the background
+       itechno uninstall        stop the hourly sync; what was added stays
+
+Links can lead to playlists, albums, tracks, artists and Liked Songs
+(https://open.spotify.com/collection/tracks).";
+const NOTHING: &str = "Nothing to sync yet. Add something with: itechno add LINK";
 
 pub async fn start(args: &[String], paths: &Paths) -> Res<()> {
   let args: Vec<&str> = args.iter().map(String::as_str).collect();
   match args.as_slice() {
-    ["add", links @ ..] if !links.is_empty() => add(&parse_links(links)?, paths),
+    ["add", links @ ..] if !links.is_empty() => add(&parse_links(links)?, paths).await,
     ["remove", links @ ..] if !links.is_empty() => remove(&parse_links(links)?, paths),
     ["list"] => {
-      let list = playlists::load(&paths.data)?;
-      list.iter().for_each(|playlist| println!("{playlist}"));
+      let list = sources::load(&paths.data)?;
+      list.iter().for_each(|source| println!("{source}"));
       if list.is_empty() {
-        println!("{NO_PLAYLISTS}");
+        println!("{NOTHING}");
       }
       Ok(())
     }
     ["sync", links @ ..] => {
-      let mut playlists = parse_links(links)?;
+      let mut wanted = parse_links(links)?;
       if links.is_empty() {
-        playlists.extend(playlists::load(&paths.data)?.into_iter().map(|playlist| playlist.uri));
+        wanted.extend(sources::load(&paths.data)?.into_iter().map(|source| source.link));
       }
-      if playlists.is_empty() {
-        println!("{NO_PLAYLISTS}");
+      if wanted.is_empty() {
+        println!("{NOTHING}");
         return Ok(());
       }
       log_in(&paths.data).await?;
-      sync::sync(&playlists, &paths.data, &print).await
+      sync::sync(&wanted, &paths.data, &print).await
     }
     ["install"] => {
       // the background job cannot ask for a login: have one that works before it first runs
@@ -54,17 +58,28 @@ pub async fn start(args: &[String], paths: &Paths) -> Res<()> {
     }
     ["uninstall"] => {
       job::uninstall(paths)?;
-      println!("Uninstalled. The playlists stay added, for: itechno sync");
+      println!("Uninstalled. What was added stays, for: itechno sync");
       Ok(())
     }
     _ => Err(USAGE.into()),
   }
 }
 
-fn add(playlists: &[SpotifyUri], paths: &Paths) -> Res<()> {
-  for uri in playlists {
-    let new = playlists::add(&paths.data, uri)?;
-    println!("{}: {uri}", if new { "Added" } else { "Already added" });
+async fn add(links: &[Link], paths: &Paths) -> Res<()> {
+  let list = sources::load(&paths.data)?;
+  let mut dropped = 0;
+  for link in links {
+    let known = list.iter().any(|source| source.link == *link);
+    if link.kind == Kind::Artist && !known && !wants_artist(link, &paths.data).await? {
+      println!("Not added: {link}");
+      dropped += 1;
+      continue;
+    }
+    let new = sources::add(&paths.data, link)?;
+    println!("{}: {link}", if new { "Added" } else { "Already added" });
+  }
+  if dropped == links.len() {
+    return Ok(());
   }
   if job::installed(paths) {
     println!("The hourly sync covers this from its next run on. To sync now: itechno sync");
@@ -74,13 +89,43 @@ fn add(playlists: &[SpotifyUri], paths: &Paths) -> Res<()> {
   Ok(())
 }
 
-fn remove(playlists: &[SpotifyUri], paths: &Paths) -> Res<()> {
+/// Says how much an artist is, and asks whether to go on if there is someone at the terminal, even when what this prints
+/// goes to a file or another program.
+async fn wants_artist(link: &Link, data: &Path) -> Res<bool> {
+  log_in(data).await?;
+  let (name, tracks) = sync::size(data, link).await?;
+  let count = sync::count(tracks);
+  let mut about = format!("{name}: {count} on albums, singles and EPs, and new ones as they come out.\n");
+  match sync::hours(tracks) {
+    0 => (),
+    1 => about += "Spotify allows about 120 an hour, so this can take an hour.\n",
+    hours => about += &format!("Spotify allows about 120 an hour, so this can take {hours} hours.\n"),
+  }
+  if !std::io::stdin().is_terminal() {
+    print!("{about}");
+    return Ok(true);
+  }
+  match File::options().write(true).open("/dev/tty") {
+    Ok(terminal) => confirm(&about, std::io::stdin().lock(), terminal),
+    Err(_) => confirm(&about, std::io::stdin().lock(), std::io::stderr()),
+  }
+}
+
+fn confirm(about: &str, mut answers: impl BufRead, mut terminal: impl Write) -> Res<bool> {
+  write!(terminal, "{about}Add all of it? [y/N] ")?;
+  terminal.flush()?;
+  let mut answer = String::new();
+  answers.read_line(&mut answer)?;
+  Ok(["y", "yes"].contains(&answer.trim().to_lowercase().as_str()))
+}
+
+fn remove(links: &[Link], paths: &Paths) -> Res<()> {
   let mut unknown = Vec::new();
-  for uri in playlists {
-    if playlists::remove(&paths.data, uri)? {
-      println!("Removed: {uri}. Music keeps what it has of it.");
+  for link in links {
+    if sources::remove(&paths.data, link)? {
+      println!("Removed: {link}. Music keeps what it has of it.");
     } else {
-      unknown.push(uri.to_uri()?);
+      unknown.push(link.to_string());
     }
   }
   if !unknown.is_empty() {
@@ -89,8 +134,11 @@ fn remove(playlists: &[SpotifyUri], paths: &Paths) -> Res<()> {
   Ok(())
 }
 
-fn parse_links(links: &[&str]) -> Res<Vec<SpotifyUri>> {
-  links.iter().map(|link| playlists::parse(link)).collect()
+/// Each of them once, even if it is there as a link and as an address.
+fn parse_links(links: &[&str]) -> Res<Vec<Link>> {
+  let mut seen = HashSet::new();
+  let links: Vec<Link> = links.iter().map(|link| Link::parse(link)).collect::<Res<_>>()?;
+  Ok(links.into_iter().filter(|link| seen.insert(link.clone())).collect())
 }
 
 /// Without a saved login, and with someone at the terminal, asks for one.
@@ -109,11 +157,39 @@ async fn log_in(data: &Path) -> Res<()> {
 
 fn print(event: Event) {
   match event {
-    Event::Playlist { name, tracks, .. } => println!("{name}: {tracks} tracks"),
+    Event::Started { name, tracks, .. } => println!("{name}: {}", sync::count(tracks)),
     Event::Track { artist, title } => println!("  {artist} - {title}"),
     Event::NoLyrics { uri, error } => eprintln!("  {uri}: no lyrics: {error}"),
     Event::TrackFailed { uri, error } => eprintln!("  {uri}: {error}"),
-    Event::PlaylistFailed { uri, error } => eprintln!("{uri}: {error}"),
-    Event::PlaylistSynced { .. } | Event::Artwork { .. } => (),
+    Event::Failed { link, error } => eprintln!("{link}: {error}"),
+    Event::Postponed { link } => println!("{link}: Spotify was asked too much, so this waits for the next sync"),
+    Event::Synced { .. } | Event::Artwork { .. } => (),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn takes_each_link_once() {
+    let [one, two] = ["37i9dQZF1DXcBWIGoYBM5M", "37i9dQZF1DXcBWIGoYBM5N"];
+    let [link, address, other] = [
+      format!("https://open.spotify.com/artist/{one}?si=1"),
+      format!("spotify:artist:{one}"),
+      format!("spotify:artist:{two}"),
+    ];
+    let links = parse_links(&[&link, &other, &address]).unwrap();
+    assert_eq!(links.iter().map(Link::to_string).collect::<Vec<_>>(), [address, other]);
+    assert!(parse_links(&[&link, "nonsense"]).is_err());
+  }
+
+  #[test]
+  fn adds_an_artist_only_after_a_yes() {
+    for (answer, wanted) in [("y\n", true), (" YES \n", true), ("n\n", false), ("\n", false), ("", false)] {
+      let mut terminal = Vec::new();
+      assert_eq!(confirm("Someone: 274 tracks\n", answer.as_bytes(), &mut terminal).unwrap(), wanted, "{answer:?}");
+      assert_eq!(terminal, b"Someone: 274 tracks\nAdd all of it? [y/N] ");
+    }
   }
 }
