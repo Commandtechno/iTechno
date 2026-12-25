@@ -16,15 +16,15 @@ pub enum Event {
   Started { link: Link, name: String, tracks: usize, missing: usize },
   /// Downloading it now.
   Track { artist: String, title: String },
-  /// The cover of that track, as a JPEG.
-  Artwork { jpeg: Vec<u8> },
+  /// The cover of that track, as a JPEG, or nothing if it has none.
+  Artwork { jpeg: Option<Vec<u8>> },
   /// Its lyrics could not be looked up, so it goes without.
   NoLyrics { uri: String, error: String },
   TrackFailed { uri: String, error: String },
   /// Music has all of its tracks now, except for those that failed.
   Synced { link: Link },
   Failed { link: Link, error: String },
-  /// Spotify refuses to say what is on it for now, because it was asked too much. The next sync tries again.
+  /// Spotify refuses to answer for now, because it was asked too much. The next sync does the rest.
   Postponed { link: Link },
 }
 
@@ -126,7 +126,8 @@ pub async fn sync(links: &[Link], data: &Path, report: &(impl Fn(Event) + Sync))
   for link in links {
     match sync_one(&session, link, &mut library, data, &mut failures, report).await {
       Ok(()) => report(Event::Synced { link: link.clone() }),
-      // on its own, waiting is all it takes
+      // Waiting is all it takes. The others still get their turn: that is one more request each if it goes on, and one
+      // that is refused every time would otherwise keep those after it from ever being synced.
       Err(e) if spotify::is_refusal(&*e) => report(Event::Postponed { link: link.clone() }),
       Err(e) => {
         report(Event::Failed { link: link.clone(), error: e.to_string() });
@@ -162,28 +163,45 @@ async fn sync_one(
   // only for show, so no reason to fail
   let _ = sources::set_name(data, link, &contents.name);
   update_cover(session, link, contents.cover, data);
-  let mut wanted = Vec::new();
-  for versions in &tracks {
-    if synced(versions, library).is_none() && !session.is_invalid() {
-      match add_first(session, versions, data, report).await {
-        Ok((track, id)) => {
-          library.insert(track, id);
-        }
-        Err(e) => {
-          report(Event::TrackFailed { uri: versions[0].to_uri()?, error: e.to_string() });
-          *failures += 1;
-        }
-      }
-    }
-    wanted.extend(synced(versions, library).cloned());
-  }
+  let add = |versions| add_first(session, versions, data, report);
+  let (wanted, refusal) = add_missing(&tracks, library, failures, report, || session.is_invalid(), add).await?;
   if link.kind.is_list() {
     music::mirror(&link.to_string(), &contents.name, &wanted)?;
   }
   if session.is_invalid() {
     return Err("lost the connection to Spotify".into());
   }
-  Ok(())
+  refusal
+}
+
+/// Adds what is not in Music yet, unless the connection is `lost` or Spotify refuses: then it refuses the rest too, and
+/// asking on only makes that last longer. Returns the persistent IDs of all that Music has by then, and the refusal.
+async fn add_missing<'a, F: Future<Output = Res<(String, String)>>>(
+  tracks: &'a [Vec<SpotifyUri>],
+  library: &mut HashMap<String, String>,
+  failures: &mut usize,
+  report: &impl Fn(Event),
+  lost: impl Fn() -> bool,
+  add: impl Fn(&'a [SpotifyUri]) -> F,
+) -> Res<(Vec<String>, Res<()>)> {
+  let mut has = Vec::new();
+  let mut refusal = Ok(());
+  for versions in tracks {
+    if synced(versions, library).is_none() && refusal.is_ok() && !lost() {
+      match add(versions).await {
+        Ok((track, id)) => {
+          library.insert(track, id);
+        }
+        Err(e) if spotify::is_refusal(&*e) => refusal = Err(e),
+        Err(e) => {
+          report(Event::TrackFailed { uri: versions[0].to_uri()?, error: e.to_string() });
+          *failures += 1;
+        }
+      }
+    }
+    has.extend(synced(versions, library).cloned());
+  }
+  Ok((has, refusal))
 }
 
 /// The persistent ID of a track in Music, if any of its versions is there. That one stays, even when a better one comes
@@ -214,8 +232,8 @@ async fn add_track(session: &Session, uri: &SpotifyUri, data: &Path, report: &(i
   let track = spotify::track(session, uri).await?;
   report(Event::Track { artist: track.artist.clone(), title: track.title.clone() });
   let (m4a, jpg) = download(session, uri, &track, data, report).await?;
-  let (id, location) = music::add(&track, &m4a, &jpg)?;
-  fs::remove_file(&jpg)?;
+  let (id, location) = music::add(&track, &m4a, jpg.as_deref())?;
+  jpg.map_or(Ok(()), fs::remove_file)?;
   // Music copies files into its own folder, unless its settings say to use them where they are
   if Path::new(&location) != m4a {
     fs::remove_file(&m4a)?;
@@ -223,18 +241,18 @@ async fn add_track(session: &Session, uri: &SpotifyUri, data: &Path, report: &(i
   Ok(id)
 }
 
-/// Downloads a track into `folder` as an AAC file that has its lyrics in it, and its cover.
+/// Downloads a track into `folder` as an AAC file that has its lyrics in it, and its cover if there is one.
 async fn download(
   session: &Session,
   uri: &SpotifyUri,
   track: &spotify::Track,
   folder: &Path,
   report: &(impl Fn(Event) + Sync),
-) -> Res<(PathBuf, PathBuf)> {
+) -> Res<(PathBuf, Option<PathBuf>)> {
   let base = folder.join(uri.to_id()?);
   let [ogg, m4a, jpg] = ["ogg", "m4a", "jpg"].map(|extension| base.with_extension(extension));
   let cover = spotify::artwork(session, track).await?;
-  fs::write(&jpg, &cover)?;
+  let jpg = cover.as_ref().map(|cover| fs::write(&jpg, cover).map(|()| jpg)).transpose()?;
   report(Event::Artwork { jpeg: cover });
   fs::write(&ogg, spotify::download(session, uri).await?)?;
   let lyrics = spotify::lyrics(session, uri).await.unwrap_or_else(|e| {
@@ -268,6 +286,42 @@ mod tests {
     assert_eq!(synced(&[other], &library), None);
     library.insert(album.to_uri().unwrap(), "from the album".into());
     assert_eq!(synced(&versions, &library).unwrap(), "from the album");
+  }
+
+  #[tokio::test]
+  async fn a_refusal_ends_an_item_early() {
+    let refused = || librespot_core::Error::resource_exhausted("429");
+    let ids = ["M", "N", "P", "Q", "R"].map(|end| format!("spotify:track:37i9dQZF1DXcBWIGoYBM5{end}"));
+    let tracks: Vec<_> = ids.iter().map(|id| vec![SpotifyUri::from_uri(id).unwrap()]).collect();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let failed = std::cell::RefCell::new(Vec::new());
+    let add = |versions: &[SpotifyUri]| {
+      let uri = versions[0].to_uri().unwrap();
+      asked.borrow_mut().push(uri.clone());
+      let added = match ids.iter().position(|id| *id == uri).unwrap() {
+        0 => Err("broken".into()),
+        1 => Ok((uri, "new".to_owned())),
+        _ => Err(refused().into()),
+      };
+      async { added }
+    };
+    let report = |event| {
+      if let Event::TrackFailed { uri, .. } = event {
+        failed.borrow_mut().push(uri);
+      }
+    };
+    let mut library = HashMap::from([(ids[4].clone(), "old".to_owned())]);
+    let mut failures = 0;
+    let (has, refusal) = add_missing(&tracks, &mut library, &mut failures, &report, || false, add).await.unwrap();
+    // what was there before stays on the playlist, although it comes after the refusal
+    assert_eq!(has, ["new", "old"]);
+    assert!(spotify::is_refusal(&*refusal.unwrap_err()));
+    assert_eq!(asked.borrow()[..], ids[..3]);
+    assert_eq!((failures, &failed.borrow()[..]), (1, &ids[..1]));
+    // without a connection, nothing is asked at all
+    let (has, refusal) = add_missing(&tracks, &mut library, &mut failures, &report, || true, add).await.unwrap();
+    assert!(refusal.is_ok());
+    assert_eq!((has.len(), asked.borrow().len(), failures), (2, 3, 1));
   }
 
   #[tokio::test]

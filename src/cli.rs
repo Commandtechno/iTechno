@@ -1,6 +1,8 @@
 //! The command line, which is also what the background job runs.
 
-use std::io::{IsTerminal, Write};
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use crate::link::{Kind, Link};
@@ -87,23 +89,33 @@ async fn add(links: &[Link], paths: &Paths) -> Res<()> {
   Ok(())
 }
 
-/// Says how much an artist is, and asks whether to go on if there is someone at the terminal.
+/// Says how much an artist is, and asks whether to go on if there is someone at the terminal, even when what this prints
+/// goes to a file or another program.
 async fn wants_artist(link: &Link, data: &Path) -> Res<bool> {
   log_in(data).await?;
   let (name, tracks) = sync::size(data, link).await?;
-  println!("{name}: {} on albums, singles and EPs, and new ones as they come out.", sync::count(tracks));
+  let count = sync::count(tracks);
+  let mut about = format!("{name}: {count} on albums, singles and EPs, and new ones as they come out.\n");
   match sync::hours(tracks) {
     0 => (),
-    1 => println!("Spotify allows about 120 an hour, so this can take an hour."),
-    hours => println!("Spotify allows about 120 an hour, so this can take {hours} hours."),
+    1 => about += "Spotify allows about 120 an hour, so this can take an hour.\n",
+    hours => about += &format!("Spotify allows about 120 an hour, so this can take {hours} hours.\n"),
   }
-  if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+  if !std::io::stdin().is_terminal() {
+    print!("{about}");
     return Ok(true);
   }
-  print!("Add all of it? [y/N] ");
-  std::io::stdout().flush()?;
+  match File::options().write(true).open("/dev/tty") {
+    Ok(terminal) => confirm(&about, std::io::stdin().lock(), terminal),
+    Err(_) => confirm(&about, std::io::stdin().lock(), std::io::stderr()),
+  }
+}
+
+fn confirm(about: &str, mut answers: impl BufRead, mut terminal: impl Write) -> Res<bool> {
+  write!(terminal, "{about}Add all of it? [y/N] ")?;
+  terminal.flush()?;
   let mut answer = String::new();
-  std::io::stdin().read_line(&mut answer)?;
+  answers.read_line(&mut answer)?;
   Ok(["y", "yes"].contains(&answer.trim().to_lowercase().as_str()))
 }
 
@@ -122,8 +134,11 @@ fn remove(links: &[Link], paths: &Paths) -> Res<()> {
   Ok(())
 }
 
+/// Each of them once, even if it is there as a link and as an address.
 fn parse_links(links: &[&str]) -> Res<Vec<Link>> {
-  links.iter().map(|link| Link::parse(link)).collect()
+  let mut seen = HashSet::new();
+  let links: Vec<Link> = links.iter().map(|link| Link::parse(link)).collect::<Res<_>>()?;
+  Ok(links.into_iter().filter(|link| seen.insert(link.clone())).collect())
 }
 
 /// Without a saved login, and with someone at the terminal, asks for one.
@@ -149,5 +164,32 @@ fn print(event: Event) {
     Event::Failed { link, error } => eprintln!("{link}: {error}"),
     Event::Postponed { link } => println!("{link}: Spotify was asked too much, so this waits for the next sync"),
     Event::Synced { .. } | Event::Artwork { .. } => (),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn takes_each_link_once() {
+    let [one, two] = ["37i9dQZF1DXcBWIGoYBM5M", "37i9dQZF1DXcBWIGoYBM5N"];
+    let [link, address, other] = [
+      format!("https://open.spotify.com/artist/{one}?si=1"),
+      format!("spotify:artist:{one}"),
+      format!("spotify:artist:{two}"),
+    ];
+    let links = parse_links(&[&link, &other, &address]).unwrap();
+    assert_eq!(links.iter().map(Link::to_string).collect::<Vec<_>>(), [address, other]);
+    assert!(parse_links(&[&link, "nonsense"]).is_err());
+  }
+
+  #[test]
+  fn adds_an_artist_only_after_a_yes() {
+    for (answer, wanted) in [("y\n", true), (" YES \n", true), ("n\n", false), ("\n", false), ("", false)] {
+      let mut terminal = Vec::new();
+      assert_eq!(confirm("Someone: 274 tracks\n", answer.as_bytes(), &mut terminal).unwrap(), wanted, "{answer:?}");
+      assert_eq!(terminal, b"Someone: 274 tracks\nAdd all of it? [y/N] ");
+    }
   }
 }
