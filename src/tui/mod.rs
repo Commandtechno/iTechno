@@ -7,6 +7,7 @@ mod pictures;
 mod setup;
 mod theme;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::stdout;
 use std::time::Duration;
@@ -125,10 +126,28 @@ struct App {
   ipod: bool,
   /// Whether the user has read what Finder does to an iPod's music.
   warned: bool,
+  /// Whether all of that was on the screen when it was last drawn.
+  readable: Cell<bool>,
   /// Counts up for things that move.
   clock: usize,
   quit: bool,
   sender: UnboundedSender<Message>,
+}
+
+/// The parts of every screen from top to bottom: header, gap, content, notice, gap and footer. They are of one size, so
+/// that nothing jumps when going from one to another, but grow to `rows` if there is room.
+fn page(screen: Rect, rows: u16) -> [Rect; 6] {
+  let [width, height] = [(screen.width, 76), (screen.height, rows.max(24))]
+    .map(|(there, wanted)| Constraint::Length(wanted.min(there.saturating_sub(2))));
+  Layout::vertical([
+    Constraint::Length(1),
+    Constraint::Length(1),
+    Constraint::Min(0),
+    Constraint::Length(2),
+    Constraint::Length(1),
+    Constraint::Length(2),
+  ])
+  .areas(screen.centered(width, height))
 }
 
 impl App {
@@ -159,6 +178,7 @@ impl App {
       asking: false,
       ipod: false,
       warned: false,
+      readable: Cell::new(false),
       clock: 0,
       quit: false,
       sender,
@@ -489,21 +509,9 @@ impl App {
     }
   }
 
-  /// Draws what all screens have, and returns the area for the rest. They are of one size, so that nothing jumps when
-  /// going from one to another, but grow to `rows` if there is room.
+  /// Draws what all screens have, and returns the area for the rest.
   fn draw_page(&self, frame: &mut Frame, title: &str, status: Line, keys: &[(&str, &str)], rows: u16) -> Rect {
-    let [width, height] = [(frame.area().width, 76), (frame.area().height, rows.max(24))]
-      .map(|(there, wanted)| Constraint::Length(wanted.min(there.saturating_sub(2))));
-    let page = frame.area().centered(width, height);
-    let [header, _, content, notice, _, footer] = Layout::vertical([
-      Constraint::Length(1),
-      Constraint::Length(1),
-      Constraint::Min(0),
-      Constraint::Length(2),
-      Constraint::Length(1),
-      Constraint::Length(2),
-    ])
-    .areas(page);
+    let [header, _, content, notice, _, footer] = page(frame.area(), rows);
     let [header, right] =
       Layout::horizontal([Constraint::Min(0), Constraint::Length(status.width() as u16)]).areas(header);
     let name = Span::styled(" itechno ", self.theme.filled(self.color()).bold());
@@ -961,6 +969,28 @@ mod tests {
     assert!(shown.contains("Click Apply") && shown.contains("open Finder"), "{shown}");
     press(&mut again, KeyCode::Esc);
     assert!(again.setup.is_none() && again.settings.set_up);
+  }
+
+  #[test]
+  fn the_ipod_warning_has_to_be_seen() {
+    const WARNING: &str = "! The first sync erases the music on the iPod. If the iPod was never synced with the Music \
+                           library of this Mac, Finder replaces all music on it. Songs that are only on the iPod are \
+                           gone after that. itechno never starts that sync. Only you do, in Finder.";
+    let mut app = app(&test_folder("the_ipod_warning_has_to_be_seen"), true);
+    app.setup = Some(Step::Ipod);
+    for (width, enough) in [(40, 23), (60, 23), (80, 19)] {
+      for height in 1..=30 {
+        app.warned = false;
+        let shown = screen(&app, width, height);
+        press(&mut app, KeyCode::Enter);
+        // in this order, with the steps next to it in between
+        let mut words = shown.split_whitespace();
+        let all = WARNING.split_whitespace().all(|word| words.any(|shown| shown == word));
+        assert_eq!((app.warned, shown.contains("I have read this")), (all, all), "{width} by {height}:\n{shown}");
+        assert_eq!(all, height >= enough, "{width} by {height}:\n{shown}");
+        assert!(all || height < 12 || shown.contains("Make the window"), "{width} by {height}:\n{shown}");
+      }
+    }
   }
 
   #[test]
