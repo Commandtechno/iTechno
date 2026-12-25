@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::Res;
+use crate::library::Order;
 
 const FILE: &str = "settings.json";
 
@@ -56,6 +57,8 @@ pub struct Settings {
   pub ipod: bool,
   /// Whether the first-time setup was finished or dismissed.
   pub set_up: bool,
+  /// What the library is sorted by.
+  pub order: Order,
 }
 
 /// Settings that are missing or unreadable are as good as new ones.
@@ -66,11 +69,17 @@ pub fn load(data: &Path) -> Settings {
     color: Color::ALL.into_iter().find(|color| saved["color"] == color.name()),
     ipod: saved["ipod"] == true,
     set_up: saved["set_up"] == true,
+    order: Order::ALL.into_iter().find(|order| saved["order"] == order.name()).unwrap_or_default(),
   }
 }
 
 pub fn save(data: &Path, settings: &Settings) -> Res<()> {
-  let saved = json!({ "color": settings.color.map(Color::name), "ipod": settings.ipod, "set_up": settings.set_up });
+  let saved = json!({
+    "color": settings.color.map(Color::name),
+    "ipod": settings.ipod,
+    "set_up": settings.set_up,
+    "order": settings.order.name(),
+  });
   Ok(fs::write(data.join(FILE), format!("{saved:#}\n"))?)
 }
 
@@ -84,7 +93,7 @@ mod tests {
     let data = test_folder("remembers_every_color");
     assert_eq!(load(&data), Settings::default());
     for color in Color::ALL {
-      let settings = Settings { color: Some(color), ipod: true, set_up: true };
+      let settings = Settings { color: Some(color), ipod: true, set_up: true, order: Order::Creator };
       save(&data, &settings).unwrap();
       assert_eq!(load(&data), settings);
     }

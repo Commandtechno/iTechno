@@ -5,6 +5,7 @@ mod audio;
 mod cli;
 mod ipod;
 mod job;
+mod library;
 mod link;
 mod music;
 mod paths;

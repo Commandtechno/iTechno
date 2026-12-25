@@ -10,11 +10,20 @@ itechno                                # the interface: setup the first time, th
 ```
 
 The setup goes through the Spotify login, the permission to use Music, something to sync, the optional hourly sync and
-the iPod, and lets you pick one of the colors of the 2012 iPod nano. Skip what you like. After that: `a` or pasting a
-link adds something, `x` removes it, `s` syncs and `q` quits, which also ends a sync that runs in the interface. `g`
-opens the setup again, to change the color or turn the hourly sync on or off. Its steps are numbered, and `1` to `6` go
-straight to one. Next to the list is the cover of what is selected, or of the track being downloaded: a picture in
-terminals that can show one, like Ghostty, kitty and iTerm2, and colored blocks in most others.
+the iPod, and lets you pick one of the colors of the 2012 iPod nano. Skip what you like. After that: `a` opens your
+Spotify library to add from, `x` removes something, `s` syncs and `q` quits, which also ends a sync that runs in the
+interface. `g` opens the setup again, to change the color or turn the hourly sync on or off. Its steps are numbered, and
+`1` to `6` go straight to one, except from the library, where numbers are part of what you look for.
+
+The library has your playlists, also those in folders, Liked Songs, saved albums and followed artists. Type to narrow it
+down, and pick with the arrow keys: `enter` adds something, or removes it if it has a `✓`. `←` and `→` go through the
+kinds, and `ctrl o` through the orders that Spotify has: Recents, Recently added, Alphabetical and Creator. What you
+pinned is always at the top. If Spotify does not say what you played last, there are no Recents. A playlist says how
+many tracks would be synced once you select it, without the podcasts and local files on it. A pasted link works too,
+there and on the main screen, also for what is not in your library.
+
+Next to the list is the cover of what is selected, or of the track being downloaded: a picture in terminals that can
+show one, like Ghostty, kitty and iTerm2, and colored blocks in most others.
 
 The same without the interface, for scripts and the hourly sync itself:
 

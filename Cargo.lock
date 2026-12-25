@@ -1220,6 +1220,7 @@ dependencies = [
  "librespot-metadata",
  "librespot-protocol",
  "mp4ameta",
+ "percent-encoding",
  "protobuf",
  "ratatui",
  "ratatui-image",

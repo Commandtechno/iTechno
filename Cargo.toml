@@ -20,6 +20,7 @@ librespot-discovery = { version = "0.8.0", default-features = false, features = 
 librespot-metadata = "0.8.0"
 librespot-protocol = "0.8.0"
 mp4ameta = "0.13"
+percent-encoding = "2"
 protobuf = "3.7"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 # without the library chafa, which would have to be installed
