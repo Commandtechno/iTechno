@@ -2,14 +2,15 @@
 //! and what counts as done is looked up where possible, so quitting halfway loses nothing.
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Widget, Wrap};
 use ratatui_image::Image;
 
-use super::{App, Message};
+use super::{App, Message, page};
 use crate::music::{self, Permission};
 use crate::settings::Color;
 use crate::{ipod, spotify};
@@ -48,6 +49,25 @@ impl Step {
       Step::Ipod => "Set up the iPod",
     }
   }
+}
+
+/// Where the list of steps goes, the title of the one that is open, and the rest of that.
+fn areas(screen: Rect) -> [Rect; 3] {
+  let [_, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(page(screen, 0)[2]);
+  let [rail, _, content] =
+    Layout::horizontal([Constraint::Length(17), Constraint::Length(3), Constraint::Min(30)]).areas(content);
+  let [title, _, content] =
+    Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(content);
+  [rail, title, content]
+}
+
+/// Whether nothing of the text is cut off there.
+fn fits(text: &Paragraph, area: Rect) -> bool {
+  // as if there was room for more below
+  let more = Rect { y: area.bottom(), height: 40, ..area };
+  let mut drawn = Buffer::empty(area.union(more));
+  text.render(drawn.area, &mut drawn);
+  !area.is_empty() && more.positions().all(|at| drawn[at].symbol() == " ")
 }
 
 impl App {
@@ -174,7 +194,7 @@ impl App {
         self.spawn(ask, Message::MusicAnswered);
       }
       Step::Hourly if !self.job => self.install_job(),
-      Step::Ipod if !self.warned => self.warned = true,
+      Step::Ipod if !self.warned => self.warned = self.readable.get(),
       Step::Ipod => {
         self.change_settings(|settings| settings.ipod = true);
         self.next_step(step);
@@ -185,6 +205,7 @@ impl App {
 
   fn enter_does(&self, step: Step) -> &'static str {
     match step {
+      Step::Ipod if !self.warned && !self.readable.get() => "",
       Step::Ipod if !self.warned => "I have read this",
       Step::Ipod => "done",
       Step::Color => "continue",
@@ -201,6 +222,10 @@ impl App {
   }
 
   pub fn draw_setup(&self, step: Step, frame: &mut Frame) {
+    let [rail, title, content] = areas(frame.area());
+    let text = Paragraph::new(self.step_text(step)).wrap(Wrap { trim: false });
+    let warning = step == Step::Ipod && !self.warned;
+    self.readable.set(warning && fits(&text, content));
     let mut keys = vec![("enter", self.enter_does(step))];
     keys.retain(|(_, does)| !does.is_empty());
     match step {
@@ -231,10 +256,7 @@ impl App {
       keys.push(("q", "quit"));
     }
     let at = Line::raw(format!("{} of {}", step as usize + 1, Step::ALL.len())).dim();
-    let content = self.draw_page(frame, "Setup", at, &keys, 0);
-    let [_, content] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(content);
-    let [rail, _, content] =
-      Layout::horizontal([Constraint::Length(17), Constraint::Length(3), Constraint::Min(30)]).areas(content);
+    self.draw_page(frame, "Setup", at, &keys, 0);
     for (row, each) in rail.rows().zip(Step::ALL) {
       let mark = if self.done(each) { "✓" } else { "·" };
       let line = Line::raw(format!(" {} {mark} {}", each as usize + 1, each.name()));
@@ -250,13 +272,15 @@ impl App {
     if let Some((_, Some(cover))) = self.pictures.shown().filter(|_| step == Step::Library && rail.height >= 16) {
       frame.render_widget(Image::new(cover), under);
     }
-    let [title, _, content] =
-      Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(content);
+    if warning && !self.readable.get() {
+      let text = Paragraph::new("Make the window larger to read the iPod warning.").bold();
+      return frame.render_widget(text.wrap(Wrap { trim: false }), title.union(content));
+    }
     frame.render_widget(Line::raw(step.title()).bold(), title);
     match step {
       Step::Color => self.draw_colors(frame, content),
       Step::Library => self.draw_library(frame, content, content.width),
-      _ => frame.render_widget(Paragraph::new(self.step_text(step)).wrap(Wrap { trim: false }), content),
+      _ => frame.render_widget(text, content),
     }
   }
 

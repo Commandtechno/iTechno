@@ -3,8 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use librespot_core::{Session, SpotifyUri};
+use tokio::task::JoinSet;
 
 use crate::link::{Kind, Link};
 use crate::sources::Source;
@@ -52,7 +54,10 @@ pub async fn look_up(data: &Path, added: &[Link]) -> Res<()> {
     let session = session.clone();
     async move { spotify::contents(&session, &link).await }
   };
-  look_up_each(data, added, ask, |link, cover| update_cover(&session, link, cover, data)).await
+  let fetch = |link: &Link, cover| {
+    tokio::spawn(update_cover(session.clone(), link.clone(), cover, data.to_owned()));
+  };
+  look_up_each(data, added, ask, fetch).await
 }
 
 async fn look_up_each<F: Future<Output = Res<spotify::Contents>>>(
@@ -112,17 +117,20 @@ pub fn hours(tracks: usize) -> usize {
   tracks.saturating_sub(25).div_ceil(120)
 }
 
-/// Fetches the cover of something if it is on the list and has a new one. That is only for show, so nothing waits for
-/// it or fails without it.
-fn update_cover(session: &Session, link: &Link, cover: spotify::Cover, data: &Path) {
-  let (session, link, data) = (session.clone(), link.clone(), data.to_owned());
-  tokio::spawn(async move {
-    let file = sources::cover_file(&data, &link, &cover)?;
-    if !file.exists() && sources::load(&data)?.iter().any(|source| source.link == link) {
-      sources::set_cover(&data, &link, &file, &spotify::cover(&session, &cover).await?)?;
-    }
-    Res::Ok(())
-  });
+/// Fetches the cover of something if it is on the list and has a new one. That is only for show, so nothing fails
+/// without it.
+async fn update_cover(session: Session, link: Link, cover: spotify::Cover, data: PathBuf) -> Res<()> {
+  let file = sources::cover_file(&data, &link, &cover)?;
+  if !file.exists() && sources::load(&data)?.iter().any(|source| source.link == link) {
+    sources::set_cover(&data, &link, &file, &spotify::cover(&session, &cover).await?)?;
+  }
+  Ok(())
+}
+
+/// Waits until the covers are there, as the program can end right after a sync. What takes longer is left for the next.
+async fn finish(mut covers: JoinSet<Res<()>>, limit: Duration) {
+  let all = async { while covers.join_next().await.is_some() {} };
+  let _ = tokio::time::timeout(limit, all).await;
 }
 
 pub async fn sync(links: &[Link], data: &Path, report: &(impl Fn(Event) + Sync)) -> Res<()> {
@@ -132,8 +140,9 @@ pub async fn sync(links: &[Link], data: &Path, report: &(impl Fn(Event) + Sync))
   let mut library = music::library()?;
 
   let mut failures = 0;
+  let mut covers = JoinSet::new();
   for link in links {
-    match sync_one(&session, link, &mut library, data, &mut failures, report).await {
+    match sync_one(&session, link, &mut library, data, &mut failures, &mut covers, report).await {
       Ok(()) => report(Event::Synced { link: link.clone() }),
       // Waiting is all it takes. The others still get their turn: that is one more request each if it goes on, and one
       // that is refused every time would otherwise keep those after it from ever being synced.
@@ -148,6 +157,7 @@ pub async fn sync(links: &[Link], data: &Path, report: &(impl Fn(Event) + Sync))
       }
     }
   }
+  finish(covers, Duration::from_secs(10)).await;
   if failures > 0 {
     return Err(format!("{failures} failed, the next sync tries again").into());
   }
@@ -161,13 +171,14 @@ async fn sync_one(
   library: &mut HashMap<String, String>,
   data: &Path,
   failures: &mut usize,
+  covers: &mut JoinSet<Res<()>>,
   report: &(impl Fn(Event) + Sync),
 ) -> Res<()> {
   let contents = spotify::contents(session, link).await;
   if let Some((name, cover)) = about(&contents) {
     // only for show, so no reason to fail
     let _ = sources::set_name(data, link, name);
-    update_cover(session, link, cover.clone(), data);
+    covers.spawn(update_cover(session.clone(), link.clone(), cover.clone(), data.to_owned()));
   }
   let contents = contents?;
   let tracks = spotify::recordings(session, &contents).await?;
@@ -395,6 +406,29 @@ mod tests {
     assert_eq!((look_up(&[]).await, asked.get()), (Ok(()), 1));
     // a lookup that starts over still says what is wrong with it
     assert_eq!(look_up(&[show]).await, Err("hosted elsewhere".into()));
+  }
+
+  #[tokio::test]
+  async fn a_sync_waits_for_its_covers() {
+    let there = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut covers = JoinSet::new();
+    let cover = |name: &'static str, wait| {
+      let there = there.clone();
+      async move {
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+        there.lock().unwrap().push(name);
+        Ok(())
+      }
+    };
+    covers.spawn(async { Err("no cover".into()) });
+    covers.spawn(cover("slow", 60));
+    covers.spawn(cover("fast", 10));
+    finish(covers, Duration::from_secs(30)).await;
+    assert_eq!(*there.lock().unwrap(), ["fast", "slow"]);
+    // but not for long
+    let mut covers = JoinSet::new();
+    covers.spawn(std::future::pending());
+    finish(covers, Duration::from_millis(20)).await;
   }
 
   /// Goes as far as Music would take over: ITECHNO_TRACK=spotify:track:ID cargo test --locked -- --ignored --nocapture
